@@ -2051,18 +2051,7 @@ pub const Agent = struct {
         defer if (cfg_for_prompt_opt) |*cfg_loaded| cfg_loaded.deinit();
         const cfg_for_prompt_ptr: ?*const Config = if (cfg_for_prompt_opt) |*cfg_loaded| cfg_loaded else null;
 
-        // The wall-clock fact travels with the input envelope, never in the
-        // cached system sections.
-        var datetime_envelope_owned: ?[]u8 = null;
-        defer if (datetime_envelope_owned) |msg| self.allocator.free(msg);
-        const safe_user_message: []const u8 = if (std.mem.eql(u8, self.prompt_style, "sections")) blk: {
-            const tz = if (cfg_for_prompt_opt) |cfg| cfg.agent.timezone else "UTC";
-            const stamp = try prompt.buildTurnDatetimeLine(self.allocator, tz);
-            defer self.allocator.free(stamp);
-            const with_stamp = try std.fmt.allocPrint(self.allocator, "{s}\n\n{s}", .{ stamp, safe_user_message_raw });
-            datetime_envelope_owned = with_stamp;
-            break :blk with_stamp;
-        } else safe_user_message_raw;
+        const safe_user_message: []const u8 = safe_user_message_raw;
 
         // Inject system prompt on first turn (or when tracked workspace files changed).
         const workspace_fp: ?u64 = prompt.workspacePromptFingerprint(
@@ -2975,7 +2964,15 @@ pub const Agent = struct {
             if (native_path) {
                 // Native protocol: one role=tool message per call, keyed by tool_call_id.
                 for (results_buf.items, 0..) |res, idx| {
-                    const budgeted = try self.applyToolResultBudget(arena, res, idx);
+                    var effective_result = res;
+                    if (!res.success and !std.mem.startsWith(u8, res.output, "invalid_arguments:") and
+                        !std.mem.startsWith(u8, res.output, "Action blocked") and
+                        !std.mem.startsWith(u8, res.output, "Interrupted") and
+                        !std.mem.startsWith(u8, res.output, "error:"))
+                    {
+                        effective_result.output = try std.fmt.allocPrint(arena, "error: {s}", .{res.output});
+                    }
+                    const budgeted = try self.applyToolResultBudget(arena, effective_result, idx);
                     const scrubbed = try providers.scrubToolOutput(arena, budgeted);
                     const redacted = if (self.redactor) |r| try r.redact(arena, scrubbed) else scrubbed;
                     const content_copy = try self.dupeForHistory(redacted);
@@ -9701,23 +9698,12 @@ test "Agent shell failure with normalized output does not poison next turn" {
         }
 
         fn captureToolResultMessage(self: *Self, messages: []const ChatMessage) void {
-            const start_marker = "<tool_result name=\"shell\" status=\"error\">";
-            const end_marker = "</tool_result>";
-
             for (messages) |msg| {
-                if (msg.role != .user) continue;
-                if (std.mem.indexOf(u8, msg.content, "[Tool results]") == null) continue;
-
+                if (msg.role != .tool) continue;
                 self.saw_tool_results = true;
-                self.saw_error_tool_result = std.mem.indexOf(u8, msg.content, "<tool_result name=\"shell\" status=\"error\">") != null;
+                self.saw_error_tool_result = std.mem.startsWith(u8, msg.content, "error:");
                 self.saw_valid_utf8_tool_results = std.unicode.utf8ValidateSlice(msg.content);
-                if (std.mem.indexOf(u8, msg.content, start_marker)) |start_idx| {
-                    const body_start = start_idx + start_marker.len;
-                    if (std.mem.indexOf(u8, msg.content[body_start..], end_marker)) |end_rel| {
-                        const body = std.mem.trim(u8, msg.content[body_start .. body_start + end_rel], " \t\r\n");
-                        self.saw_non_empty_error_tool_result = body.len > 0;
-                    }
-                }
+                self.saw_non_empty_error_tool_result = std.mem.trim(u8, msg.content, " \t\r\n").len > 0;
                 break;
             }
         }
@@ -11176,9 +11162,9 @@ test "filterToolsForPromptText empty group excludes MCP tools" {
     try std.testing.expectEqualStrings("shell", result[0].name());
 }
 
-test "Agent system prompt keeps parameters when streaming disables native tool schemas" {
-    // Regression: streaming turns send tools=null, so the text prompt must keep
-    // Parameters even if the provider supports native tools.
+test "Agent streaming keeps native tool schemas and prompt note" {
+    // Phase 1 (W3): streaming turns send the tools array and the prompt uses
+    // the native-tools note instead of XML Parameters blocks.
     const StreamingPromptCapture = struct {
         captured_system: ?[]u8 = null,
         capture_alloc: std.mem.Allocator,
@@ -11208,7 +11194,7 @@ test "Agent system prompt keeps parameters when streaming disables native tool s
             callback: providers.StreamCallback,
             callback_ctx: *anyopaque,
         ) anyerror!providers.StreamChatResult {
-            try std.testing.expect(request.tools == null);
+            try std.testing.expect(request.tools != null);
             const self: *@This() = @ptrCast(@alignCast(ptr));
             for (request.messages) |msg| {
                 if (msg.role == .system) {
@@ -11278,7 +11264,8 @@ test "Agent system prompt keeps parameters when streaming disables native tool s
     try std.testing.expect(provider_state.captured_system != null);
     const captured = provider_state.captured_system.?;
     try std.testing.expect(std.mem.indexOf(u8, captured, "**shell**: shell") != null);
-    try std.testing.expect(std.mem.indexOf(u8, captured, "Parameters: `{}`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, captured, "Tools are provided through the native function-calling interface") != null);
+    try std.testing.expect(std.mem.indexOf(u8, captured, "Parameters: `{}`") == null);
     try std.testing.expect(std.mem.indexOf(u8, captured, "mcp_secret_lookup") == null);
 }
 

@@ -2587,6 +2587,51 @@ fn renderIdentitySection(allocator: std.mem.Allocator, raw_ctx: *const anyopaque
     return try allocator.dupe(u8, IDENTITY_BASE);
 }
 
+fn renderConversationContextSection(allocator: std.mem.Allocator, raw_ctx: *const anyopaque) !?[]u8 {
+    const ctx = sectionCtx(raw_ctx);
+    const cc = ctx.conversation_context orelse return null;
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    var writer: std.Io.Writer.Allocating = .fromArrayList(allocator, &buf);
+    const w = &writer.writer;
+    try w.writeAll("## Conversation Context\n\n");
+    if (cc.channel) |ch| try w.print("- Channel: {s}\n", .{ch});
+    if (cc.is_group) |ig| {
+        if (ig) {
+            if (cc.group_id) |gid| {
+                try w.writeAll("- Chat type: group\n");
+                try w.print("- Group ID: {s}\n", .{gid});
+            } else {
+                try w.writeAll("- Chat type: group\n");
+            }
+        } else {
+            try w.writeAll("- Chat type: direct message\n");
+        }
+    }
+    if (cc.sender_number) |num| try w.print("- Sender phone: {s}\n", .{num});
+    if (cc.sender_name) |name| {
+        if (cc.sender_uuid) |uuid| {
+            try w.print("- Sender: {s} ({s})\n", .{ name, uuid });
+        } else {
+            try w.print("- Sender: {s}\n", .{name});
+        }
+    } else if (cc.sender_uuid) |uuid| {
+        try w.print("- Sender: ({s})\n", .{uuid});
+    }
+    if (cc.sender_id) |sid| {
+        const is_discord = if (cc.channel) |ch| std.ascii.eqlIgnoreCase(ch, "discord") else false;
+        if (is_discord) {
+            try w.print("- Sender Discord ID: {s}\n", .{sid});
+        } else {
+            try w.print("- Sender ID: {s}\n", .{sid});
+        }
+    }
+    if (cc.sender_username) |uname| try w.print("- Sender username: {s}\n", .{uname});
+    if (cc.sender_display_name) |dname| try w.print("- Sender display name: {s}\n", .{dname});
+    buf = writer.toArrayList();
+    return try buf.toOwnedSlice(allocator);
+}
+
 fn renderProjectContextSection(allocator: std.mem.Allocator, raw_ctx: *const anyopaque) !?[]u8 {
     const ctx = sectionCtx(raw_ctx);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
@@ -2754,6 +2799,7 @@ fn renderCapabilitiesSection(allocator: std.mem.Allocator, raw_ctx: *const anyop
 /// Ordered section definitions for the Momo prompt.
 pub const prompt_section_defs = [_]sections_mod.SectionDef{
     .{ .key = "identity", .render = renderIdentitySection },
+    .{ .key = "conversation_context", .render = renderConversationContextSection },
     .{ .key = "project_context", .tag = false, .render = renderProjectContextSection },
     .{ .key = "skills", .tag = false, .render = renderSkillsSection },
     .{ .key = "safety", .render = renderSafetySection },

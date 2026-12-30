@@ -254,8 +254,13 @@ test "sections: deterministic render and delta patch" {
     const entry = patch.get("greeting").?;
     try std.testing.expectEqualStrings("<greeting>\ngoodbye\n</greeting>", entry.text.?);
 
-    // Removed section -> null entry.
-    var removed_plan = try planSystemEntry(allocator, &desired, &changed);
+    // Removed section -> null entry. Render a map that lacks `greeting`.
+    const identity_only_defs = [_]SectionDef{
+        .{ .key = "identity", .render = renderIdentity },
+    };
+    var without_greeting = try renderSections(allocator, &identity_only_defs, opaque_ctx);
+    defer without_greeting.deinit();
+    var removed_plan = try planSystemEntry(allocator, &desired, &without_greeting);
     defer removed_plan.deinit();
     const removed = removed_plan.get("greeting").?;
     try std.testing.expect(removed.text == null);
