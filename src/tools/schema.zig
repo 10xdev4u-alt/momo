@@ -700,3 +700,255 @@ test "schema validate rejects non-object" {
 test "schema validate rejects invalid json" {
     try std.testing.expect(!SchemaCleanr.validate(std.testing.allocator, "{bad json}"));
 }
+
+// ════════════════════════════════════════════════════════════════════════════
+// Tool argument validation (subset of JSON Schema)
+// ════════════════════════════════════════════════════════════════════════════
+
+const ArgsErr = struct {
+    buf: std.ArrayListUnmanaged(u8) = .empty,
+    allocator: std.mem.Allocator,
+
+    fn set(self: *ArgsErr, comptime fmt: []const u8, args: anytype) void {
+        self.buf.clearRetainingCapacity();
+        var writer = std.Io.Writer.Allocating.fromArrayList(self.allocator, &self.buf);
+        writer.writer.print(fmt, args) catch {};
+        self.buf = writer.toArrayList();
+    }
+};
+
+fn jsonTypeName(v: std.json.Value) []const u8 {
+    return switch (v) {
+        .null => "null",
+        .bool => "boolean",
+        .integer => "integer",
+        .float => "number",
+        .number_string => "number",
+        .string => "string",
+        .array => "array",
+        .object => "object",
+    };
+}
+
+fn typeMatches(expected: []const u8, v: std.json.Value) bool {
+    if (std.mem.eql(u8, expected, "object")) return v == .object;
+    if (std.mem.eql(u8, expected, "array")) return v == .array;
+    if (std.mem.eql(u8, expected, "string")) return v == .string;
+    if (std.mem.eql(u8, expected, "boolean")) return v == .bool;
+    if (std.mem.eql(u8, expected, "null")) return v == .null;
+    if (std.mem.eql(u8, expected, "integer")) return v == .integer;
+    if (std.mem.eql(u8, expected, "number")) return v == .integer or v == .float or v == .number_string;
+    return true;
+}
+
+fn jsonValuesEqual(a: std.json.Value, b: std.json.Value) bool {
+    if (@intFromEnum(a) != @intFromEnum(b)) {
+        const a_num = a == .integer or a == .float;
+        const b_num = b == .integer or b == .float;
+        if (!(a_num and b_num)) return false;
+        const af: f64 = if (a == .integer) @floatFromInt(a.integer) else a.float;
+        const bf: f64 = if (b == .integer) @floatFromInt(b.integer) else b.float;
+        return af == bf;
+    }
+    return switch (a) {
+        .null => true,
+        .bool => a.bool == b.bool,
+        .integer => a.integer == b.integer,
+        .float => a.float == b.float,
+        .number_string => std.mem.eql(u8, a.number_string, b.number_string),
+        .string => std.mem.eql(u8, a.string, b.string),
+        .array => blk: {
+            if (a.array.items.len != b.array.items.len) break :blk false;
+            for (a.array.items, b.array.items) |x, y| {
+                if (!jsonValuesEqual(x, y)) break :blk false;
+            }
+            break :blk true;
+        },
+        .object => blk: {
+            if (a.object.count() != b.object.count()) break :blk false;
+            var it = a.object.iterator();
+            while (it.next()) |entry| {
+                const other = b.object.get(entry.key_ptr.*) orelse break :blk false;
+                if (!jsonValuesEqual(entry.value_ptr.*, other)) break :blk false;
+            }
+            break :blk true;
+        },
+    };
+}
+
+fn validateValueInner(schema: std.json.Value, value: std.json.Value, path: []const u8, err: *ArgsErr) bool {
+    if (schema != .object) return true;
+    const obj = schema.object;
+
+    if (obj.get("type")) |tv| {
+        switch (tv) {
+            .string => |t| {
+                if (!typeMatches(t, value)) {
+                    err.set("expected {s} at {s}, got {s}", .{ t, path, jsonTypeName(value) });
+                    return false;
+                }
+            },
+            .array => |arr| {
+                var matched = false;
+                for (arr.items) |item| {
+                    if (item == .string and typeMatches(item.string, value)) {
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched) {
+                    err.set("unexpected type {s} at {s}", .{ jsonTypeName(value), path });
+                    return false;
+                }
+            },
+            else => {},
+        }
+    }
+
+    if (obj.get("enum")) |ev| {
+        if (ev == .array) {
+            var found = false;
+            for (ev.array.items) |allowed| {
+                if (jsonValuesEqual(allowed, value)) {
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) {
+                err.set("value at {s} must be one of the enum options", .{path});
+                return false;
+            }
+        }
+    }
+
+    if (obj.get("oneOf")) |ov| {
+        if (ov == .array) {
+            return validateUnion(obj, ov.array.items, value, path, err, true);
+        }
+    }
+    if (obj.get("anyOf")) |av| {
+        if (av == .array) {
+            return validateUnion(obj, av.array.items, value, path, err, false);
+        }
+    }
+
+    switch (value) {
+        .object => |map| {
+            if (obj.get("required")) |rv| {
+                if (rv == .array) {
+                    for (rv.array.items) |req| {
+                        if (req != .string) continue;
+                        if (!map.contains(req.string)) {
+                            err.set("missing required argument \"{s}\"", .{req.string});
+                            return false;
+                        }
+                    }
+                }
+            }
+            if (obj.get("properties")) |pv| {
+                if (pv == .object) {
+                    var it = map.iterator();
+                    while (it.next()) |entry| {
+                        if (pv.object.get(entry.key_ptr.*)) |prop_schema| {
+                            if (!validateValueInner(prop_schema, entry.value_ptr.*, entry.key_ptr.*, err)) return false;
+                        } else if (obj.get("additionalProperties")) |ap| {
+                            switch (ap) {
+                                .bool => |b| if (!b) {
+                                    err.set("unknown argument \"{s}\"", .{entry.key_ptr.*});
+                                    return false;
+                                },
+                                .object => if (!validateValueInner(ap, entry.value_ptr.*, entry.key_ptr.*, err)) return false,
+                                else => {},
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        .array => |arr| {
+            if (obj.get("items")) |items| {
+                for (arr.items, 0..) |item, i| {
+                    var ibuf: [96]u8 = undefined;
+                    const ipath = std.fmt.bufPrint(&ibuf, "{s}[{d}]", .{ path, i }) catch path;
+                    if (!validateValueInner(items, item, ipath, err)) return false;
+                }
+            }
+        },
+        else => {},
+    }
+    return true;
+}
+
+fn validateUnion(
+    obj: std.json.ObjectMap,
+    options: []const std.json.Value,
+    value: std.json.Value,
+    path: []const u8,
+    err: *ArgsErr,
+    exactly_one: bool,
+) bool {
+    _ = obj;
+    if (options.len == 0) return true;
+    var matches: usize = 0;
+    var scratch = ArgsErr{ .allocator = err.allocator };
+    defer scratch.buf.deinit(err.allocator);
+    for (options) |opt| {
+        if (validateValueInner(opt, value, path, &scratch)) matches += 1;
+    }
+    if (matches == 0 or (exactly_one and matches != 1)) {
+        err.set("value at {s} does not match the expected schema", .{path});
+        return false;
+    }
+    return true;
+}
+
+/// Validate tool-call arguments against a tool's JSON schema subset.
+/// Returns null when valid, or an owned `invalid_arguments: …` diagnostic
+/// message (allocated with `allocator`) when invalid.
+/// Unsupported schema keywords are validated permissively.
+pub fn validateArguments(
+    allocator: std.mem.Allocator,
+    schema_json: []const u8,
+    args: std.json.Value,
+) !?[]const u8 {
+    if (schema_json.len == 0) return null;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const parsed = std.json.parseFromSlice(std.json.Value, a, schema_json, .{}) catch return null;
+    if (parsed.value != .object) return null;
+
+    var err = ArgsErr{ .allocator = allocator };
+    if (validateValueInner(parsed.value, args, "$", &err)) {
+        err.buf.deinit(allocator);
+        return null;
+    }
+    const raw = try allocator.dupe(u8, err.buf.items);
+    err.buf.deinit(allocator);
+    const out = try std.fmt.allocPrint(allocator, "invalid_arguments: {s}", .{raw});
+    allocator.free(raw);
+    return out;
+}
+
+test "tools: invalid_arguments diagnostic" {
+    const allocator = std.testing.allocator;
+    const schema_json =
+        \\{"type":"object","required":["path"],"properties":{"path":{"type":"string"},"limit":{"type":"integer","enum":[10,20]}},"additionalProperties":false}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, "{\"limit\":20}", .{});
+    defer parsed.deinit();
+    const missing = (try validateArguments(allocator, schema_json, parsed.value)).?;
+    defer allocator.free(missing);
+    try std.testing.expect(std.mem.startsWith(u8, missing, "invalid_arguments:"));
+    try std.testing.expect(std.mem.indexOf(u8, missing, "path") != null);
+
+    var parsed2 = try std.json.parseFromSlice(std.json.Value, allocator, "{\"path\":\"a.txt\",\"limit\":30}", .{});
+    defer parsed2.deinit();
+    const bad_enum = (try validateArguments(allocator, schema_json, parsed2.value)).?;
+    defer allocator.free(bad_enum);
+    try std.testing.expect(std.mem.startsWith(u8, bad_enum, "invalid_arguments:"));
+
+    var parsed3 = try std.json.parseFromSlice(std.json.Value, allocator, "{\"path\":\"a.txt\",\"limit\":10}", .{});
+    defer parsed3.deinit();
+    try std.testing.expect((try validateArguments(allocator, schema_json, parsed3.value)) == null);
+}

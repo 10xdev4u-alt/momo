@@ -282,6 +282,8 @@ pub const StreamChatResult = struct {
     reasoning_content: ?[]const u8 = null,
     usage: TokenUsage = .{},
     model: []const u8 = "",
+    /// Native tool calls assembled from streamed tool-call deltas (owned).
+    tool_calls: []const ToolCall = &.{},
 };
 
 pub fn shouldRecoverPartialStream(accumulated_len: usize, saw_done: bool) bool {
@@ -318,12 +320,15 @@ pub fn emitChatResponseAsStream(
         }
     }
     callback(callback_ctx, StreamChunk.finalChunk());
+    const tool_calls = response.tool_calls;
+    response.tool_calls = &.{};
     freeStreamUnusedChatResponseFields(allocator, response);
     return .{
         .content = response.content,
         .reasoning_content = reasoning_content,
         .usage = response.usage,
         .model = response.model,
+        .tool_calls = tool_calls,
     };
 }
 
@@ -901,6 +906,15 @@ test "emitChatResponseAsStream frees unused chat response fields" {
     defer if (result.content) |content| allocator.free(content);
     defer if (result.reasoning_content) |reasoning| allocator.free(reasoning);
     defer if (result.model.len > 0) allocator.free(result.model);
+    defer {
+        for (result.tool_calls) |tc| {
+            allocator.free(tc.id);
+            allocator.free(tc.name);
+            allocator.free(tc.arguments);
+        }
+        if (result.tool_calls.len > 0) allocator.free(result.tool_calls);
+    }
+    try std.testing.expectEqual(@as(usize, 1), result.tool_calls.len);
 
     try std.testing.expectEqual(@as(usize, 1), ctx.text_count);
     try std.testing.expect(ctx.saw_final);

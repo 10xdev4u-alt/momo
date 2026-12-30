@@ -412,6 +412,12 @@ pub const AgentConfig = struct {
     max_tool_iterations: u32 = 1000,
     max_history_messages: u32 = 100,
     parallel_tools: bool = false,
+    /// Per-tool-result character budget. Larger outputs are truncated (head+tail)
+    /// with a notice and spilled to `.nullclaw/tool-outputs/`. 0 disables the budget.
+    max_tool_result_chars: u32 = 32_000,
+    /// System prompt assembly: "sections" (named sections + positional deltas)
+    /// or "legacy" (single concatenated prompt).
+    prompt_style: []const u8 = "sections",
     tool_dispatcher: []const u8 = "auto",
     default_queue_mode: QueueMode = .off,
     token_limit: u64 = DEFAULT_AGENT_TOKEN_LIMIT,
