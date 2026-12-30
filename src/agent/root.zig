@@ -3307,12 +3307,15 @@ pub const Agent = struct {
         }
         const safe_id = safe_id_buf[0..safe_len];
 
-        const out_dir = try std.fmt.allocPrint(allocator, "{s}/.nullclaw/tool-outputs", .{self.workspace_dir});
-        const spill_path = try std.fmt.allocPrint(allocator, "{s}/.nullclaw/tool-outputs/{s}_{d}.txt", .{ self.workspace_dir, safe_id, index });
+        const spill_rel = try std.fmt.allocPrint(allocator, ".nullclaw/tool-outputs/{s}_{d}.txt", .{ safe_id, index });
+        const spill_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ self.workspace_dir, spill_rel });
         var spill_note: []const u8 = "";
-        if (std_compat.fs.cwd().makePath(out_dir)) |_| {
-            if (std_compat.fs.cwd().writeFile(.{ .sub_path = spill_path, .data = res.output })) |_| {
-                spill_note = spill_path;
+        if (std_compat.fs.openDirAbsolute(self.workspace_dir, .{})) |ws_dir| {
+            defer ws_dir.close();
+            if (ws_dir.makePath(".nullclaw/tool-outputs")) |_| {
+                if (ws_dir.writeFile(.{ .sub_path = spill_rel, .data = res.output })) |_| {
+                    spill_note = spill_path;
+                } else |_| {}
             } else |_| {}
         } else |_| {}
 
@@ -12563,4 +12566,342 @@ test "Agent: redactor scrubs PII in system prompt" {
     // System prompt content must reach provider with email redacted.
     try std.testing.expect(std.mem.indexOf(u8, captured, "[EMAIL_1]") != null);
     try std.testing.expect(std.mem.indexOf(u8, captured, "user@example.com") == null);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Phase 1 loop tests (native protocol, parallel tools, result budget)
+// ═══════════════════════════════════════════════════════════════════════════
+
+const LoopSleepTool = struct {
+    const Self = @This();
+    pub const tool_name = "sleep_tool";
+    pub const tool_description = "sleep for given ms then echo a tag";
+    pub const tool_params = "{\"type\":\"object\",\"properties\":{\"ms\":{\"type\":\"integer\"},\"tag\":{\"type\":\"string\"}},\"required\":[\"ms\",\"tag\"]}";
+    pub const vtable = tools_mod.ToolVTable(Self);
+
+    fn tool(self: *Self) Tool {
+        return .{ .ptr = @ptrCast(self), .vtable = &vtable };
+    }
+
+    pub fn execute(_: *Self, allocator: std.mem.Allocator, args: tools_mod.JsonObjectMap) !tools_mod.ToolResult {
+        const ms: i64 = if (args.get("ms")) |v| (if (v == .integer) v.integer else 0) else 0;
+        const tag: []const u8 = if (args.get("tag")) |v| (if (v == .string) v.string else "") else "";
+        if (ms > 0) std_compat.thread.sleep(@intCast(ms * std.time.ns_per_ms));
+        return .{ .success = true, .output = try allocator.dupe(u8, tag) };
+    }
+};
+
+const LoopBigTool = struct {
+    const Self = @This();
+    pub const tool_name = "big_tool";
+    pub const tool_description = "returns a large output";
+    pub const tool_params = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}";
+    pub const vtable = tools_mod.ToolVTable(Self);
+
+    fn tool(self: *Self) Tool {
+        return .{ .ptr = @ptrCast(self), .vtable = &vtable };
+    }
+
+    pub fn execute(_: *Self, allocator: std.mem.Allocator, _: tools_mod.JsonObjectMap) !tools_mod.ToolResult {
+        const out = try allocator.alloc(u8, 5000);
+        @memset(out, 'x');
+        return .{ .success = true, .output = out };
+    }
+};
+
+const LoopNativeProvider = struct {
+    call_count: usize = 0,
+    expect_order: [2][]const u8 = .{ "slow", "fast" },
+    saw_assistant_calls: usize = 0,
+    saw_tool_results: usize = 0,
+    saw_xml_markup: bool = false,
+
+    fn chatWithSystem(_: *anyopaque, allocator: std.mem.Allocator, _: ?[]const u8, _: []const u8, _: []const u8, _: f64) anyerror![]const u8 {
+        return allocator.dupe(u8, "");
+    }
+
+    fn chat(ptr: *anyopaque, allocator: std.mem.Allocator, request: providers.ChatRequest, _: []const u8, _: f64) anyerror!providers.ChatResponse {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        self.call_count += 1;
+
+        if (self.call_count == 1) {
+            const calls = try allocator.alloc(providers.ToolCall, 2);
+            calls[0] = .{
+                .id = try allocator.dupe(u8, "call_1"),
+                .name = try allocator.dupe(u8, "sleep_tool"),
+                .arguments = try allocator.dupe(u8, "{\"ms\":200,\"tag\":\"slow\"}"),
+            };
+            calls[1] = .{
+                .id = try allocator.dupe(u8, "call_2"),
+                .name = try allocator.dupe(u8, "sleep_tool"),
+                .arguments = try allocator.dupe(u8, "{\"ms\":200,\"tag\":\"fast\"}"),
+            };
+            return .{
+                .content = try allocator.dupe(u8, "working"),
+                .tool_calls = calls,
+                .usage = .{},
+                .model = try allocator.dupe(u8, "test-model"),
+            };
+        }
+
+        // Second round: verify native protocol history shape.
+        var seen_tool_msgs: usize = 0;
+        for (request.messages) |msg| {
+            if (msg.role != .system and (std.mem.indexOf(u8, msg.content, "<tool_call") != null or std.mem.indexOf(u8, msg.content, "<tool_result") != null)) {
+                self.saw_xml_markup = true;
+            }
+            if (msg.role == .assistant) {
+                if (msg.tool_calls) |tc| {
+                    self.saw_assistant_calls = tc.len;
+                    try std.testing.expect(tc.len == 2);
+                    try std.testing.expectEqualStrings("call_1", tc[0].id);
+                    try std.testing.expectEqualStrings("call_2", tc[1].id);
+                }
+            }
+            if (msg.role == .tool) {
+                const expected = self.expect_order[seen_tool_msgs];
+                try std.testing.expectEqualStrings(expected, msg.content);
+                try std.testing.expectEqualStrings(if (seen_tool_msgs == 0) "call_1" else "call_2", msg.tool_call_id.?);
+                seen_tool_msgs += 1;
+            }
+        }
+        self.saw_tool_results = seen_tool_msgs;
+
+        return .{
+            .content = try allocator.dupe(u8, "done"),
+            .tool_calls = &.{},
+            .usage = .{},
+            .model = try allocator.dupe(u8, "test-model"),
+        };
+    }
+
+    fn supportsNativeTools(_: *anyopaque) bool {
+        return true;
+    }
+
+    fn getName(_: *anyopaque) []const u8 {
+        return "loop-native-provider";
+    }
+
+    fn deinitFn(_: *anyopaque) void {}
+};
+
+test "loop: parallel tool round preserves result order" {
+    const allocator = std.testing.allocator;
+    var provider_state = LoopNativeProvider{ .expect_order = .{ "slow", "fast" } };
+    const vtable = Provider.VTable{
+        .chatWithSystem = LoopNativeProvider.chatWithSystem,
+        .chat = LoopNativeProvider.chat,
+        .supportsNativeTools = LoopNativeProvider.supportsNativeTools,
+        .getName = LoopNativeProvider.getName,
+        .deinit = LoopNativeProvider.deinitFn,
+    };
+    const provider = Provider{ .ptr = @ptrCast(&provider_state), .vtable = &vtable };
+
+    var sleep_impl = LoopSleepTool{};
+    const tool_list = [_]Tool{sleep_impl.tool()};
+    const specs = try allocator.alloc(ToolSpec, 1);
+    specs[0] = .{ .name = tool_list[0].name(), .description = tool_list[0].description(), .parameters_json = tool_list[0].parametersJson() };
+
+    var noop = observability.NoopObserver{};
+    var agent = Agent{
+        .allocator = allocator,
+        .provider = provider,
+        .tools = &tool_list,
+        .tool_specs = specs,
+        .mem = null,
+        .observer = noop.observer(),
+        .model_name = "test-model",
+        .temperature = 0.7,
+        .workspace_dir = "/tmp",
+        .max_tool_iterations = 4,
+        .max_history_messages = 50,
+        .auto_save = false,
+        .history = .empty,
+        .total_tokens = 0,
+        .has_system_prompt = false,
+        .parallel_tools = true,
+    };
+    defer agent.deinit();
+
+    const started = std_compat.time.milliTimestamp();
+    const response = try agent.turn("go");
+    defer allocator.free(response);
+    const elapsed: i64 = std_compat.time.milliTimestamp() - started;
+
+    try std.testing.expectEqualStrings("done", response);
+    try std.testing.expectEqual(@as(usize, 2), provider_state.call_count);
+    try std.testing.expectEqual(@as(usize, 2), provider_state.saw_assistant_calls);
+    try std.testing.expectEqual(@as(usize, 2), provider_state.saw_tool_results);
+    try std.testing.expect(!provider_state.saw_xml_markup);
+    try std.testing.expect(elapsed < 350);
+}
+
+test "loop: sequential override" {
+    const allocator = std.testing.allocator;
+    var provider_state = LoopNativeProvider{ .expect_order = .{ "slow", "fast" } };
+    const vtable = Provider.VTable{
+        .chatWithSystem = LoopNativeProvider.chatWithSystem,
+        .chat = LoopNativeProvider.chat,
+        .supportsNativeTools = LoopNativeProvider.supportsNativeTools,
+        .getName = LoopNativeProvider.getName,
+        .deinit = LoopNativeProvider.deinitFn,
+    };
+    const provider = Provider{ .ptr = @ptrCast(&provider_state), .vtable = &vtable };
+
+    var sleep_impl = LoopSleepTool{};
+    var seq_vtable = tools_mod.ToolVTable(LoopSleepTool);
+    seq_vtable.execution_mode = &struct {
+        fn f(_: *anyopaque) tools_mod.ExecutionMode {
+            return .sequential;
+        }
+    }.f;
+    const seq_tool = Tool{ .ptr = @ptrCast(&sleep_impl), .vtable = &seq_vtable };
+    const tool_list = [_]Tool{seq_tool};
+    const specs = try allocator.alloc(ToolSpec, 1);
+    specs[0] = .{ .name = tool_list[0].name(), .description = tool_list[0].description(), .parameters_json = tool_list[0].parametersJson() };
+
+    var noop = observability.NoopObserver{};
+    var agent = Agent{
+        .allocator = allocator,
+        .provider = provider,
+        .tools = &tool_list,
+        .tool_specs = specs,
+        .mem = null,
+        .observer = noop.observer(),
+        .model_name = "test-model",
+        .temperature = 0.7,
+        .workspace_dir = "/tmp",
+        .max_tool_iterations = 4,
+        .max_history_messages = 50,
+        .auto_save = false,
+        .history = .empty,
+        .total_tokens = 0,
+        .has_system_prompt = false,
+        .parallel_tools = true,
+    };
+    defer agent.deinit();
+
+    const started = std_compat.time.milliTimestamp();
+    const response = try agent.turn("go");
+    defer allocator.free(response);
+    const elapsed: i64 = std_compat.time.milliTimestamp() - started;
+
+    try std.testing.expectEqualStrings("done", response);
+    try std.testing.expectEqual(@as(usize, 2), provider_state.saw_tool_results);
+    try std.testing.expect(elapsed >= 350);
+}
+
+const LoopBigProvider = struct {
+    call_count: usize = 0,
+    captured: ?[]u8 = null,
+
+    fn chatWithSystem(_: *anyopaque, allocator: std.mem.Allocator, _: ?[]const u8, _: []const u8, _: []const u8, _: f64) anyerror![]const u8 {
+        return allocator.dupe(u8, "");
+    }
+
+    fn chat(ptr: *anyopaque, allocator: std.mem.Allocator, request: providers.ChatRequest, _: []const u8, _: f64) anyerror!providers.ChatResponse {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        self.call_count += 1;
+        if (self.call_count == 1) {
+            const calls = try allocator.alloc(providers.ToolCall, 1);
+            calls[0] = .{
+                .id = try allocator.dupe(u8, "call_big"),
+                .name = try allocator.dupe(u8, "big_tool"),
+                .arguments = try allocator.dupe(u8, "{}"),
+            };
+            return .{
+                .content = try allocator.dupe(u8, ""),
+                .tool_calls = calls,
+                .usage = .{},
+                .model = try allocator.dupe(u8, "test-model"),
+            };
+        }
+        for (request.messages) |msg| {
+            if (msg.role == .tool) {
+                if (self.captured) |old| allocator.free(old);
+                self.captured = try allocator.dupe(u8, msg.content);
+                break;
+            }
+        }
+        return .{
+            .content = try allocator.dupe(u8, "done"),
+            .tool_calls = &.{},
+            .usage = .{},
+            .model = try allocator.dupe(u8, "test-model"),
+        };
+    }
+
+    fn supportsNativeTools(_: *anyopaque) bool {
+        return true;
+    }
+
+    fn getName(_: *anyopaque) []const u8 {
+        return "loop-big-provider";
+    }
+
+    fn deinitFn(_: *anyopaque) void {}
+};
+
+test "loop: result budget spills and truncates" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
+    defer allocator.free(workspace);
+
+    var provider_state = LoopBigProvider{};
+    defer if (provider_state.captured) |c| allocator.free(c);
+    const vtable = Provider.VTable{
+        .chatWithSystem = LoopBigProvider.chatWithSystem,
+        .chat = LoopBigProvider.chat,
+        .supportsNativeTools = LoopBigProvider.supportsNativeTools,
+        .getName = LoopBigProvider.getName,
+        .deinit = LoopBigProvider.deinitFn,
+    };
+    const provider = Provider{ .ptr = @ptrCast(&provider_state), .vtable = &vtable };
+
+    var big_impl = LoopBigTool{};
+    const tool_list = [_]Tool{big_impl.tool()};
+    const specs = try allocator.alloc(ToolSpec, 1);
+    specs[0] = .{ .name = tool_list[0].name(), .description = tool_list[0].description(), .parameters_json = tool_list[0].parametersJson() };
+
+    var noop = observability.NoopObserver{};
+    var agent = Agent{
+        .allocator = allocator,
+        .provider = provider,
+        .tools = &tool_list,
+        .tool_specs = specs,
+        .mem = null,
+        .observer = noop.observer(),
+        .model_name = "test-model",
+        .temperature = 0.7,
+        .workspace_dir = workspace,
+        .max_tool_iterations = 4,
+        .max_history_messages = 50,
+        .auto_save = false,
+        .history = .empty,
+        .total_tokens = 0,
+        .has_system_prompt = false,
+        .max_tool_result_chars = 400,
+    };
+    defer agent.deinit();
+
+    const response = try agent.turn("go");
+    defer allocator.free(response);
+    try std.testing.expectEqualStrings("done", response);
+    const content = provider_state.captured orelse return error.TestUnexpectedResult;
+    try std.testing.expect(content.len < 800);
+    try std.testing.expect(std.mem.indexOf(u8, content, "[... truncated") != null);
+    const note_idx = std.mem.indexOf(u8, content, "full output at ").?;
+    const path_start = note_idx + "full output at ".len;
+    const path_end_rel = std.mem.indexOfScalar(u8, content[path_start..], ']').?;
+    const spill_path = content[path_start .. path_start + path_end_rel];
+
+    const file = try std_compat.fs.openFileAbsolute(spill_path, .{});
+    defer file.close();
+    const spilled = try file.readToEndAlloc(allocator, 10000);
+    defer allocator.free(spilled);
+    try std.testing.expectEqual(@as(usize, 5000), spilled.len);
+    try std.testing.expect(spilled[0] == 'x');
 }
