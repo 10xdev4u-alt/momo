@@ -492,6 +492,9 @@ pub const OpenRouterProvider = struct {
                 try buf.appendSlice(allocator, ",\"tool_call_id\":");
                 try root.appendJsonString(&buf, allocator, tc_id);
             }
+            if (msg.tool_calls) |calls| {
+                if (calls.len > 0) try root.appendToolCallsOpenAI(&buf, allocator, calls);
+            }
             try buf.append(allocator, '}');
         }
 
@@ -537,6 +540,9 @@ pub const OpenRouterProvider = struct {
             if (msg.tool_call_id) |tc_id| {
                 try buf.appendSlice(allocator, ",\"tool_call_id\":");
                 try root.appendJsonString(&buf, allocator, tc_id);
+            }
+            if (msg.tool_calls) |calls| {
+                if (calls.len > 0) try root.appendToolCallsOpenAI(&buf, allocator, calls);
             }
             try buf.append(allocator, '}');
         }

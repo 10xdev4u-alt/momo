@@ -177,6 +177,15 @@ pub const ToolSpec = struct {
     parameters_json: []const u8,
 };
 
+/// How a tool may be scheduled within a tool round.
+pub const ExecutionMode = enum {
+    /// May run concurrently with other parallel-safe tools (explicit opt-in).
+    parallel,
+    /// Must run alone, in call order (default; also used by tools that mutate
+    /// shared state such as paths or an MCP stdio session).
+    sequential,
+};
+
 /// Tool vtable — implement for any capability.
 /// Uses Zig's type-erased interface pattern.
 pub const Tool = struct {
@@ -190,6 +199,8 @@ pub const Tool = struct {
         description: *const fn (ptr: *anyopaque) []const u8,
         parameters_json: *const fn (ptr: *anyopaque) []const u8,
         deinit: ?*const fn (ptr: *anyopaque, allocator: std.mem.Allocator) void = null,
+        /// Optional scheduling hint. Default when unset: sequential.
+        execution_mode: ?*const fn (ptr: *anyopaque) ExecutionMode = null,
     };
 
     pub fn execute(self: Tool, allocator: std.mem.Allocator, args: JsonObjectMap) !ToolResult {
@@ -207,6 +218,13 @@ pub const Tool = struct {
 
     pub fn parametersJson(self: Tool) []const u8 {
         return self.vtable.parameters_json(self.ptr);
+    }
+
+    pub fn executionMode(self: Tool) ExecutionMode {
+        if (self.vtable.execution_mode) |f| return f(self.ptr);
+        // Undeclared tools may hold unsynchronized state (e.g. a shared MCP
+        // stdio session): opt into concurrency explicitly.
+        return .sequential;
     }
 
     pub fn spec(self: Tool) ToolSpec {

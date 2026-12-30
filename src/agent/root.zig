@@ -30,6 +30,7 @@ const Observer = observability.Observer;
 const ObserverEvent = observability.ObserverEvent;
 const SecurityPolicy = @import("../security/policy.zig").SecurityPolicy;
 const util = @import("../util.zig");
+const json_util = @import("../json_util.zig");
 const verbose_mod = @import("../verbose.zig");
 const cost_mod = @import("../cost.zig");
 
@@ -39,6 +40,7 @@ pub const compaction = @import("compaction.zig");
 pub const context_tokens = @import("context_tokens.zig");
 pub const max_tokens_resolver = @import("max_tokens.zig");
 pub const prompt = @import("prompt.zig");
+pub const sections = @import("sections.zig");
 pub const memory_loader = @import("memory_loader.zig");
 pub const commands = @import("commands.zig");
 const ParsedToolCall = dispatcher.ParsedToolCall;
@@ -57,6 +59,152 @@ const DEFAULT_MAX_HISTORY: u32 = 50;
 
 pub fn estimate_text_tokens(text: []const u8) u32 {
     return @intCast((text.len + 3) / 4);
+}
+
+/// Serializes policy rate tracking across parallel tool workers.
+var policy_action_mu: std_compat.sync.Mutex = .{};
+
+fn isValidJsonObjectText(text: []const u8) bool {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len == 0 or trimmed[0] != '{') return false;
+    const parsed = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, trimmed, .{}) catch return false;
+    defer parsed.deinit();
+    return parsed.value == .object;
+}
+
+fn appendRedactedJsonValue(
+    arena: std.mem.Allocator,
+    buf: *std.ArrayListUnmanaged(u8),
+    redactor: *redaction.Redactor,
+    value: std.json.Value,
+) !void {
+    switch (value) {
+        .null => try buf.appendSlice(arena, "null"),
+        .bool => |b| try buf.appendSlice(arena, if (b) "true" else "false"),
+        .integer => |n| {
+            var tmp: [48]u8 = undefined;
+            const text = try std.fmt.bufPrint(&tmp, "{d}", .{n});
+            const redacted = try redactor.redact(arena, text);
+            if (std.mem.eql(u8, redacted, text)) try buf.appendSlice(arena, text) else try json_util.appendJsonString(buf, arena, redacted);
+        },
+        .float => |f| {
+            var tmp: [64]u8 = undefined;
+            const text = try std.fmt.bufPrint(&tmp, "{d}", .{f});
+            const redacted = try redactor.redact(arena, text);
+            if (std.mem.eql(u8, redacted, text)) try buf.appendSlice(arena, text) else try json_util.appendJsonString(buf, arena, redacted);
+        },
+        .number_string => |s| {
+            const redacted = try redactor.redact(arena, s);
+            if (std.mem.eql(u8, redacted, s)) try buf.appendSlice(arena, s) else try json_util.appendJsonString(buf, arena, redacted);
+        },
+        .string => |s| {
+            const redacted = try redactor.redact(arena, s);
+            try json_util.appendJsonString(buf, arena, redacted);
+        },
+        .array => |arr| {
+            try buf.append(arena, '[');
+            for (arr.items, 0..) |item, i| {
+                if (i > 0) try buf.append(arena, ',');
+                try appendRedactedJsonValue(arena, buf, redactor, item);
+            }
+            try buf.append(arena, ']');
+        },
+        .object => |obj| {
+            try buf.append(arena, '{');
+            var it = obj.iterator();
+            var i: usize = 0;
+            while (it.next()) |entry| : (i += 1) {
+                if (i > 0) try buf.append(arena, ',');
+                const key = try redactor.redact(arena, entry.key_ptr.*);
+                try json_util.appendJsonString(buf, arena, key);
+                try buf.append(arena, ':');
+                try appendRedactedJsonValue(arena, buf, redactor, entry.value_ptr.*);
+            }
+            try buf.append(arena, '}');
+        },
+    }
+}
+
+/// Redact PII in tool-call arguments value by value and re-serialize, so a
+/// redacted number becomes a JSON string instead of corrupting the JSON text.
+fn redactToolArgumentsJson(arena: std.mem.Allocator, redactor: *redaction.Redactor, raw_args: []const u8) ![]const u8 {
+    if (!isValidJsonObjectText(raw_args)) return redactor.redact(arena, raw_args);
+    const parsed = std.json.parseFromSlice(std.json.Value, arena, raw_args, .{}) catch return redactor.redact(arena, raw_args);
+    defer parsed.deinit();
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    try appendRedactedJsonValue(arena, &buf, redactor, parsed.value);
+    return buf.toOwnedSlice(arena);
+}
+
+/// Copy parsed tool calls into owned `providers.ToolCall` items for history.
+/// Invalid JSON arguments are normalized to `{}` so the next request body
+/// stays valid; argument values are redacted when a redactor is configured.
+fn dupeParsedToolCallsForHistory(
+    allocator: std.mem.Allocator,
+    redactor: ?*redaction.Redactor,
+    calls: []const ParsedToolCall,
+) ![]const providers.ToolCall {
+    if (calls.len == 0) return &.{};
+    const out = try allocator.alloc(providers.ToolCall, calls.len);
+    var built: usize = 0;
+    errdefer {
+        for (out[0..built]) |tc| {
+            allocator.free(tc.id);
+            allocator.free(tc.name);
+            allocator.free(tc.arguments);
+        }
+        allocator.free(out);
+    }
+    for (calls, 0..) |call, i| {
+        const id = if (call.tool_call_id) |v|
+            (if (v.len > 0) try allocator.dupe(u8, v) else try std.fmt.allocPrint(allocator, "call_{d}", .{i}))
+        else
+            try std.fmt.allocPrint(allocator, "call_{d}", .{i});
+        const raw_args = if (isValidJsonObjectText(call.arguments_json)) call.arguments_json else "{}";
+        const redacted_args = if (redactor) |r| try redactToolArgumentsJson(allocator, r, raw_args) else try allocator.dupe(u8, raw_args);
+        out[i] = .{
+            .id = id,
+            .name = try allocator.dupe(u8, call.name),
+            .arguments = redacted_args,
+        };
+        built += 1;
+    }
+    return out;
+}
+
+/// Worker context for one parallel tool call.
+const ParallelToolCtx = struct {
+    agent: *Agent,
+    call: ParsedToolCall,
+    arena: std.heap.ArenaAllocator,
+    result: ToolExecutionResult = .{ .name = "", .output = "", .success = false },
+
+    fn run(self: *ParallelToolCtx) void {
+        const alloc = self.arena.allocator();
+        self.result = self.agent.executeTool(alloc, self.call);
+    }
+};
+
+/// Copy signed thinking blocks into owned history storage.
+fn dupeReasoningBlocks(allocator: std.mem.Allocator, blocks: []const providers.ReasoningBlock) ![]const providers.ReasoningBlock {
+    if (blocks.len == 0) return &.{};
+    const out = try allocator.alloc(providers.ReasoningBlock, blocks.len);
+    var built: usize = 0;
+    errdefer {
+        for (out[0..built]) |rb| {
+            allocator.free(rb.thinking);
+            allocator.free(rb.signature);
+        }
+        allocator.free(out);
+    }
+    for (blocks, 0..) |rb, i| {
+        out[i] = .{
+            .thinking = try allocator.dupe(u8, rb.thinking),
+            .signature = try allocator.dupe(u8, rb.signature),
+        };
+        built += 1;
+    }
+    return out;
 }
 
 // ─── Progress hints ──────────────────────────────────────────────────────────
@@ -297,6 +445,13 @@ pub const Agent = struct {
     detected_vision_disabled: std.ArrayListUnmanaged([]const u8) = .empty,
     max_tool_iterations: u32,
     max_history_messages: u32,
+    /// Run independent tool calls of one round concurrently.
+    parallel_tools: bool = false,
+    /// Per-result character budget; larger outputs are truncated and spilled to a file.
+    max_tool_result_chars: u32 = 32000,
+    /// System prompt assembly style: "sections" or "legacy" (direct-construction
+    /// default; configured agents default to "sections").
+    prompt_style: []const u8 = "legacy",
     auto_save: bool,
     compact_context: bool = true,
     token_limit: u64 = 0,
@@ -378,6 +533,8 @@ pub const Agent = struct {
     interrupt_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// Tracks currently running tool and effective interruptions for user-facing reporting.
     tool_state_mu: std_compat.sync.Mutex = .{},
+    /// Serializes redactor mutations when worker threads log diagnostics.
+    redactor_mu: std_compat.sync.Mutex = .{},
     active_tool_name: ?[]u8 = null,
     interrupted_tools: std.ArrayListUnmanaged([]u8) = .empty,
     /// Conversation context for the current turn.
@@ -404,6 +561,8 @@ pub const Agent = struct {
 
     /// Whether the system prompt has been injected.
     has_system_prompt: bool = false,
+    /// Last shown named-section map (used to compute positional deltas).
+    shown_sections: ?sections.SectionMap = null,
     /// Whether the currently injected system prompt contains conversation context.
     system_prompt_has_conversation_context: bool = false,
     /// Fingerprint of the conversation context used for the cached system prompt.
@@ -423,13 +582,37 @@ pub const Agent = struct {
     pub const OwnedMessage = struct {
         role: providers.Role,
         content: []const u8,
+        tool_call_id: ?[]const u8 = null,
+        name: ?[]const u8 = null,
+        tool_calls: []const providers.ToolCall = &.{},
+        reasoning_blocks: []const providers.ReasoningBlock = &.{},
 
         pub fn deinit(self: *const OwnedMessage, allocator: std.mem.Allocator) void {
             allocator.free(self.content);
+            if (self.tool_call_id) |id| allocator.free(id);
+            if (self.name) |n| allocator.free(n);
+            for (self.tool_calls) |tc| {
+                allocator.free(tc.id);
+                allocator.free(tc.name);
+                allocator.free(tc.arguments);
+            }
+            if (self.tool_calls.len > 0) allocator.free(self.tool_calls);
+            for (self.reasoning_blocks) |rb| {
+                allocator.free(rb.thinking);
+                allocator.free(rb.signature);
+            }
+            if (self.reasoning_blocks.len > 0) allocator.free(self.reasoning_blocks);
         }
 
         fn toChatMessage(self: *const OwnedMessage) ChatMessage {
-            return .{ .role = self.role, .content = self.content };
+            return .{
+                .role = self.role,
+                .content = self.content,
+                .tool_call_id = self.tool_call_id,
+                .name = self.name,
+                .tool_calls = if (self.tool_calls.len > 0) self.tool_calls else null,
+                .reasoning_blocks = if (self.reasoning_blocks.len > 0) self.reasoning_blocks else null,
+            };
         }
     };
 
@@ -612,6 +795,9 @@ pub const Agent = struct {
             .auto_disable_vision_on_error = cfg.agent.auto_disable_vision_on_error,
             .max_tool_iterations = cfg.agent.max_tool_iterations,
             .max_history_messages = cfg.agent.max_history_messages,
+            .parallel_tools = cfg.agent.parallel_tools,
+            .max_tool_result_chars = cfg.agent.max_tool_result_chars,
+            .prompt_style = cfg.agent.prompt_style,
             .auto_save = cfg.memory.auto_save,
             .compact_context = cfg.agent.compact_context,
             .token_limit = resolved_token_limit,
@@ -653,6 +839,7 @@ pub const Agent = struct {
         if (self.profile_system_prompt_owned and self.profile_system_prompt != null) self.allocator.free(self.profile_system_prompt.?);
         if (self.workspace_dir_owned) self.allocator.free(self.workspace_dir);
         if (self.system_prompt_model_name) |model| self.allocator.free(model);
+        if (self.shown_sections) |*map| map.deinit();
         if (self.last_route_trace) |trace| self.allocator.free(trace);
         if (self.exec_node_id_owned and self.exec_node_id != null) self.allocator.free(self.exec_node_id.?);
         if (self.tts_provider_owned and self.tts_provider != null) self.allocator.free(self.tts_provider.?);
@@ -776,6 +963,9 @@ pub const Agent = struct {
         for (messages) |msg| {
             if (msg.name) |name| total_chars +|= name.len;
             if (msg.tool_call_id) |tool_call_id| total_chars +|= tool_call_id.len;
+            if (msg.tool_calls) |tool_calls| {
+                for (tool_calls) |tc| total_chars +|= tc.id.len +| tc.name.len +| tc.arguments.len;
+            }
             if (msg.content_parts) |parts| {
                 // content_parts are the provider-facing payload; avoid double counting
                 // mirrored plain `content` unless parts are unexpectedly empty.
@@ -1959,7 +2149,7 @@ pub const Agent = struct {
         };
         var safe_user_message_owned: ?[]u8 = null;
         defer if (safe_user_message_owned) |msg| self.allocator.free(msg);
-        const safe_user_message = if (self.redactor) |r| blk: {
+        const safe_user_message_raw = if (self.redactor) |r| blk: {
             safe_user_message_owned = try r.redact(self.allocator, effective_user_message);
             break :blk safe_user_message_owned.?;
         } else effective_user_message;
@@ -1978,6 +2168,8 @@ pub const Agent = struct {
         var cfg_for_prompt_opt: ?Config = Config.load(self.allocator) catch null;
         defer if (cfg_for_prompt_opt) |*cfg_loaded| cfg_loaded.deinit();
         const cfg_for_prompt_ptr: ?*const Config = if (cfg_for_prompt_opt) |*cfg_loaded| cfg_loaded else null;
+
+        const safe_user_message: []const u8 = safe_user_message_raw;
 
         // Inject system prompt on first turn (or when tracked workspace files changed).
         const workspace_fp: ?u64 = prompt.workspacePromptFingerprint(
@@ -2010,8 +2202,7 @@ pub const Agent = struct {
             var prompt_tools_arena = std.heap.ArenaAllocator.init(self.allocator);
             defer prompt_tools_arena.deinit();
             const prompt_tools = try self.filterToolsForPromptText(prompt_tools_arena.allocator());
-            const prompt_is_streaming = self.stream_callback != null and self.stream_ctx != null and self.provider.supportsStreaming();
-            const prompt_native_tools_enabled = !prompt_is_streaming and self.provider.supportsNativeTools();
+            const prompt_native_tools_enabled = self.provider.supportsNativeTools();
 
             const capabilities_section = capabilities_mod.buildPromptSection(
                 self.allocator,
@@ -2020,7 +2211,33 @@ pub const Agent = struct {
             ) catch null;
             defer if (capabilities_section) |section| self.allocator.free(section);
 
-            const full_system = try prompt.buildSystemPrompt(self.allocator, .{
+            const active_skill_section = try commands.buildActiveSkillPromptSection(self);
+            defer if (active_skill_section) |section| self.allocator.free(section);
+
+            const use_sections = std.mem.eql(u8, self.prompt_style, "sections");
+            const full_system = if (use_sections) blk: {
+                var map = try prompt.buildSectionMap(self.allocator, .{
+                    .workspace_dir = self.workspace_dir,
+                    .model_name = turn_model_name,
+                    .tools = prompt_tools,
+                    .timezone = if (cfg_for_prompt_ptr) |cfg_ptr| cfg_ptr.agent.timezone else "UTC",
+                    .capabilities_section = capabilities_section,
+                    .conversation_context = self.conversation_context,
+                    .bootstrap_provider = self.bootstrap,
+                    .identity_config = if (cfg_for_prompt_ptr) |cfg| cfg.identity else null,
+                    .observer = self.observer,
+                    .native_tools_enabled = prompt_native_tools_enabled,
+                    .profile_name = self.profile_name,
+                    .profile_system_prompt = self.profile_system_prompt,
+                    .active_skill_section = active_skill_section,
+                });
+                const prev_map: ?*const sections.SectionMap = if (self.shown_sections != null) &self.shown_sections.? else null;
+                var plan = try sections.planSystemEntry(self.allocator, prev_map, &map);
+                plan.deinit();
+                if (self.shown_sections) |*old_map| old_map.deinit();
+                self.shown_sections = map;
+                break :blk try map.render(self.allocator);
+            } else try prompt.buildSystemPrompt(self.allocator, .{
                 .workspace_dir = self.workspace_dir,
                 .model_name = turn_model_name,
                 .tools = prompt_tools,
@@ -2032,10 +2249,9 @@ pub const Agent = struct {
                 .observer = self.observer,
                 .native_tools_enabled = prompt_native_tools_enabled,
             });
-            const active_skill_section = try commands.buildActiveSkillPromptSection(self);
-            defer if (active_skill_section) |section| self.allocator.free(section);
 
             const final_system = blk: {
+                if (use_sections) break :blk full_system;
                 const has_profile_prompt = self.profile_system_prompt != null and self.profile_system_prompt.?.len > 0;
                 if (!has_profile_prompt and active_skill_section == null) break :blk full_system;
 
@@ -2189,7 +2405,7 @@ pub const Agent = struct {
 
             const timer_start = std_compat.time.milliTimestamp();
             const is_streaming = self.stream_callback != null and self.stream_ctx != null and self.provider.supportsStreaming();
-            const native_tools_enabled = !is_streaming and self.provider.supportsNativeTools();
+            const native_tools_enabled = self.provider.supportsNativeTools();
             const include_reasoning = self.reasoning_mode != .off;
 
             // Filter tool specs for this turn (arena-owned; may be self.tool_specs directly if no groups).
@@ -2220,7 +2436,7 @@ pub const Agent = struct {
                         .model = turn_model_name,
                         .temperature = self.temperature,
                         .max_tokens = request_max_tokens,
-                        .tools = null,
+                        .tools = if (native_tools_enabled) turn_tool_specs else null,
                         .timeout_secs = self.message_timeout_secs,
                         .reasoning_effort = self.reasoning_effort,
                         .include_reasoning = include_reasoning,
@@ -2257,7 +2473,7 @@ pub const Agent = struct {
                                 .model = turn_model_name,
                                 .temperature = self.temperature,
                                 .max_tokens = retry_max_tokens,
-                                .tools = null,
+                                .tools = if (native_tools_enabled) turn_tool_specs else null,
                                 .timeout_secs = self.message_timeout_secs,
                                 .reasoning_effort = self.reasoning_effort,
                                 .include_reasoning = include_reasoning,
@@ -2280,7 +2496,7 @@ pub const Agent = struct {
                 response = ChatResponse{
                     .content = stream_result.content,
                     .reasoning_content = stream_result.reasoning_content,
-                    .tool_calls = &.{},
+                    .tool_calls = stream_result.tool_calls,
                     .usage = stream_result.usage,
                     .model = stream_result.model,
                 };
@@ -2507,10 +2723,19 @@ pub const Agent = struct {
                 if (free_assistant_history and assistant_history_content.len > 0) self.allocator.free(assistant_history_content);
             }
 
+            var native_path = false;
             if (use_native) {
                 // Provider returned structured tool_calls — convert them
                 parsed_calls = try dispatcher.parseStructuredToolCalls(self.allocator, response.tool_calls);
                 free_parsed_calls = true;
+
+                for (parsed_calls, 0..) |*call, i| {
+                    if (call.tool_call_id == null or call.tool_call_id.?.len == 0) {
+                        // Include the iteration so synthetic ids stay unique across rounds
+                        // (the replay cache keys native calls by id).
+                        call.tool_call_id = try std.fmt.allocPrint(self.allocator, "call_{d}_{d}", .{ iteration, i });
+                    }
+                }
 
                 if (parsed_calls.len == 0) {
                     // Structured calls were empty (e.g. all had empty names) — try XML fallback
@@ -2522,15 +2747,17 @@ pub const Agent = struct {
                     free_parsed_calls = true;
                     parsed_text = xml_parsed.text;
                     free_parsed_text = true;
-                }
 
-                // Build history content with serialized tool calls
-                assistant_history_content = try dispatcher.buildAssistantHistoryWithToolCalls(
-                    self.allocator,
-                    response_text,
-                    parsed_calls,
-                );
-                free_assistant_history = true;
+                    assistant_history_content = try dispatcher.buildAssistantHistoryWithToolCalls(
+                        self.allocator,
+                        response_text,
+                        parsed_calls,
+                    );
+                    free_assistant_history = true;
+                } else {
+                    native_path = true;
+                    assistant_history_content = response_text;
+                }
             } else {
                 // No native tool calls — parse response text for XML tool calls
                 const xml_parsed = try dispatcher.parseToolCalls(self.allocator, response_text);
@@ -2703,7 +2930,14 @@ pub const Agent = struct {
 
             // Once appended, history owns the buffer.
             const safe_assistant_content = try self.redactOwnedForHistory(assistant_content);
-            try self.appendOwnedHistoryMessage(.{ .role = .assistant, .content = safe_assistant_content });
+            var assistant_history_msg = OwnedMessage{ .role = .assistant, .content = safe_assistant_content };
+            if (native_path) {
+                assistant_history_msg.tool_calls = try dupeParsedToolCallsForHistory(self.allocator, self.redactor, parsed_calls);
+                if (response.reasoning_blocks.len > 0) {
+                    assistant_history_msg.reasoning_blocks = try dupeReasoningBlocks(self.allocator, response.reasoning_blocks);
+                }
+            }
+            try self.appendOwnedHistoryMessage(assistant_history_msg);
 
             // Execute each tool call
             var results_buf: std.ArrayListUnmanaged(ToolExecutionResult) = .empty;
@@ -2716,8 +2950,131 @@ pub const Agent = struct {
                 log.info("tool-call batch session=0x{x} count={d}", .{ session_hash, parsed_calls.len });
             }
 
+            const use_parallel = native_path and self.parallel_tools and parsed_calls.len > 1 and
+                !builtin.single_threaded and self.toolCallsAllowParallel(parsed_calls);
+
+            var parallel_ctxs_to_free: []ParallelToolCtx = &.{};
+            defer for (parallel_ctxs_to_free) |*c| c.arena.deinit();
+
+            if (use_parallel) {
+                const ctxs = try arena.alloc(ParallelToolCtx, parsed_calls.len);
+                const threads = try arena.alloc(?std.Thread, parsed_calls.len);
+                const skip = try arena.alloc(bool, parsed_calls.len);
+                const first_occurrence = try arena.alloc(usize, parsed_calls.len);
+                for (parsed_calls, 0..) |call, idx| {
+                    ctxs[idx] = .{
+                        .agent = self,
+                        .call = call,
+                        .arena = std.heap.ArenaAllocator.init(self.allocator),
+                    };
+                    threads[idx] = null;
+                    skip[idx] = false;
+                    first_occurrence[idx] = idx;
+                }
+                // Deduplicate by fingerprint: duplicates within this batch reuse the
+                // first call's result, and calls already seen this turn hit the cache.
+                for (parsed_calls, 0..) |call, idx| {
+                    const fp = toolCallDedupFingerprint(call);
+                    for (parsed_calls[0..idx], 0..) |other, j| {
+                        if (toolCallDedupFingerprint(other) == fp) {
+                            skip[idx] = true;
+                            first_occurrence[idx] = j;
+                            break;
+                        }
+                    }
+                    if (!skip[idx] and cachedToolCallResultInTurn(&seen_tool_call_results, call) != null) {
+                        skip[idx] = true;
+                    }
+                }
+                for (parsed_calls, 0..) |call, idx| {
+                    if (skip[idx]) continue;
+                    if (self.log_tool_calls) {
+                        log.info(
+                            "tool-call start session=0x{x} index={d} name={s} id={s}",
+                            .{ session_hash, idx + 1, call.name, call.tool_call_id orelse "-" },
+                        );
+                    }
+                    const tool_start_event = ObserverEvent{ .tool_call_start = .{ .tool = call.name } };
+                    self.observer.recordEvent(&tool_start_event);
+                    if (self.progress_callback) |cb| {
+                        if (self.progress_ctx) |pctx| cb(pctx, .{ .text = call.name });
+                    }
+                }
+                parallel_ctxs_to_free = ctxs;
+                for (ctxs, 0..) |*ctx, idx| {
+                    if (skip[idx]) continue;
+                    threads[idx] = std.Thread.spawn(.{}, ParallelToolCtx.run, .{ctx}) catch null;
+                    if (threads[idx] == null) ctx.run();
+                }
+                for (threads) |t| {
+                    if (t) |th| th.join();
+                }
+                if (self.isInterruptRequested()) {
+                    const partial = try arena.alloc(ToolExecutionResult, parsed_calls.len);
+                    for (parsed_calls, 0..) |call, idx| {
+                        if (!skip[idx]) {
+                            partial[idx] = ctxs[idx].result;
+                            continue;
+                        }
+                        if (cachedToolCallResultInTurn(&seen_tool_call_results, call)) |cached_result| {
+                            partial[idx] = .{ .name = call.name, .output = cached_result.output, .success = cached_result.success, .tool_call_id = call.tool_call_id };
+                            continue;
+                        }
+                        if (first_occurrence[idx] != idx and !skip[first_occurrence[idx]]) {
+                            const first = ctxs[first_occurrence[idx]].result;
+                            partial[idx] = .{ .name = call.name, .output = first.output, .success = first.success, .tool_call_id = call.tool_call_id };
+                            continue;
+                        }
+                        partial[idx] = .{ .name = call.name, .output = "", .success = false, .tool_call_id = call.tool_call_id };
+                    }
+                    try self.appendNativeInterruptResults(arena, parsed_calls, partial);
+                    self.freeResponseFields(&response);
+                    return self.interruptedReply();
+                }
+                for (parsed_calls, 0..) |call, idx| {
+                    const result: ToolExecutionResult = blk: {
+                        if (skip[idx]) {
+                            if (cachedToolCallResultInTurn(&seen_tool_call_results, call)) |cached_result| {
+                                break :blk ToolExecutionResult{
+                                    .name = call.name,
+                                    .output = cached_result.output,
+                                    .success = cached_result.success,
+                                    .tool_call_id = call.tool_call_id,
+                                };
+                            }
+                            if (first_occurrence[idx] != idx and !skip[first_occurrence[idx]]) {
+                                const first = ctxs[first_occurrence[idx]].result;
+                                break :blk ToolExecutionResult{
+                                    .name = call.name,
+                                    .output = first.output,
+                                    .success = first.success,
+                                    .tool_call_id = call.tool_call_id,
+                                };
+                            }
+                        }
+                        break :blk ctxs[idx].result;
+                    };
+                    rememberToolCallResultInTurn(self.allocator, &seen_tool_call_results, call, result);
+                    if (self.log_tool_calls) {
+                        log.info(
+                            "tool-call done session=0x{x} index={d} name={s} success={} duration_ms=0",
+                            .{ session_hash, idx + 1, call.name, result.success },
+                        );
+                    }
+                    const tool_event = ObserverEvent{ .tool_call = .{
+                        .tool = call.name,
+                        .duration_ms = 0,
+                        .success = result.success,
+                        .args = null,
+                        .detail = if (!result.success) self.safeToolDiagnosticText(arena, result.output) else null,
+                    } };
+                    self.observer.recordEvent(&tool_event);
+                    try results_buf.append(self.allocator, result);
+                }
+            } else {
             for (parsed_calls, 0..) |call, idx| {
                 if (self.isInterruptRequested()) {
+                    if (native_path) try self.appendNativeInterruptResults(arena, parsed_calls, results_buf.items);
                     self.freeResponseFields(&response);
                     return self.interruptedReply();
                 }
@@ -2789,22 +3146,54 @@ pub const Agent = struct {
 
                 try results_buf.append(self.allocator, result);
             }
+            }
 
-            // Format tool results, scrub credentials, add reflection prompt, and add to history
-            const formatted_results = try dispatcher.formatToolResults(arena, results_buf.items);
-            const scrubbed_results = try providers.scrubToolOutput(arena, formatted_results);
-            const redacted_results = if (self.redactor) |r| try r.redact(arena, scrubbed_results) else scrubbed_results;
-            const with_reflection = try std.fmt.allocPrint(
-                arena,
-                "{s}\n\nReflect on the tool results above and decide your next steps. " ++
-                    "If a tool failed due to policy/permissions, do not repeat the same blocked call; explain the limitation and choose a different available tool or ask the user for permission/config change. " ++
-                    "If a tool failed due to a transient issue (timeout/network/rate-limit), proactively retry up to 2 times with adjusted parameters before giving up.",
-                .{redacted_results},
-            );
-            try self.history.append(self.allocator, .{
-                .role = .user,
-                .content = try self.allocator.dupe(u8, with_reflection),
-            });
+            if (native_path) {
+                // Native protocol: one role=tool message per call, keyed by tool_call_id.
+                for (results_buf.items, 0..) |res, idx| {
+                    var effective_result = res;
+                    if (!res.success and !std.mem.startsWith(u8, res.output, "invalid_arguments:") and
+                        !std.mem.startsWith(u8, res.output, "Action blocked") and
+                        !std.mem.startsWith(u8, res.output, "Interrupted") and
+                        !std.mem.startsWith(u8, res.output, "error:"))
+                    {
+                        effective_result.output = try std.fmt.allocPrint(arena, "error: {s}", .{res.output});
+                    }
+                    // Sanitize the full output BEFORE truncation so the spill file
+                    // never persists unredacted secrets or PII (and loses nothing).
+                    const scrubbed_full = try providers.scrubToolOutputNoTruncate(arena, effective_result.output);
+                    const redacted_full = if (self.redactor) |r| try r.redact(arena, scrubbed_full) else scrubbed_full;
+                    effective_result.output = redacted_full;
+                    const budgeted = try self.applyToolResultBudget(arena, effective_result, idx);
+                    const content_copy = try self.allocator.dupe(u8, budgeted);
+                    const call_id = if (idx < parsed_calls.len and parsed_calls[idx].tool_call_id != null)
+                        parsed_calls[idx].tool_call_id.?
+                    else
+                        "";
+                    try self.appendOwnedHistoryMessage(.{
+                        .role = .tool,
+                        .content = content_copy,
+                        .tool_call_id = try self.allocator.dupe(u8, call_id),
+                        .name = try self.allocator.dupe(u8, res.name),
+                    });
+                }
+            } else {
+                // XML fallback: format tool results as text, add reflection prompt, and add to history
+                const formatted_results = try dispatcher.formatToolResults(arena, results_buf.items);
+                const scrubbed_results = try providers.scrubToolOutput(arena, formatted_results);
+                const redacted_results = if (self.redactor) |r| try r.redact(arena, scrubbed_results) else scrubbed_results;
+                const with_reflection = try std.fmt.allocPrint(
+                    arena,
+                    "{s}\n\nReflect on the tool results above and decide your next steps. " ++
+                        "If a tool failed due to policy/permissions, do not repeat the same blocked call; explain the limitation and choose a different available tool or ask the user for permission/config change. " ++
+                        "If a tool failed due to a transient issue (timeout/network/rate-limit), proactively retry up to 2 times with adjusted parameters before giving up.",
+                    .{redacted_results},
+                );
+                try self.history.append(self.allocator, .{
+                    .role = .user,
+                    .content = try self.allocator.dupe(u8, with_reflection),
+                });
+            }
 
             self.trimHistory();
 
@@ -2978,16 +3367,11 @@ pub const Agent = struct {
         return false;
     }
 
+    /// Replay identity of a tool call: name plus arguments. Call IDs are history
+    /// identifiers only (synthetic ones change every round), so they must not
+    /// decide whether a repeated call reuses a cached result.
     fn toolCallDedupFingerprint(call: ParsedToolCall) u64 {
         var hasher = std.hash.Wyhash.init(0);
-        if (call.tool_call_id) |tool_call_id| {
-            if (tool_call_id.len > 0) {
-                hasher.update("id:");
-                hasher.update(tool_call_id);
-                return hasher.final();
-            }
-        }
-
         hasher.update("sig:");
         hasher.update(call.name);
         hasher.update("\n");
@@ -3076,6 +3460,102 @@ pub const Agent = struct {
             std.ascii.eqlIgnoreCase(key, "__bootstrap.prompt.TOOLS.md");
     }
 
+    /// True when every called tool may execute concurrently (no tool declares
+    /// itself sequential in its vtable).
+    fn toolCallsAllowParallel(self: *Agent, calls: []const ParsedToolCall) bool {
+        for (calls) |call| {
+            for (self.tools) |t| {
+                if (std.ascii.eqlIgnoreCase(t.name(), std.mem.trim(u8, call.name, " \t\r\n"))) {
+                    if (t.executionMode() == .sequential) return false;
+                    break;
+                }
+            }
+        }
+        return true;
+    }
+
+    /// Apply the per-result character budget. Oversized results are truncated
+    /// (head + tail) with a notice and the full output is spilled to a file.
+    fn applyToolResultBudget(self: *Agent, allocator: std.mem.Allocator, res: ToolExecutionResult, index: usize) ![]const u8 {
+        const cap: usize = self.max_tool_result_chars;
+        if (cap == 0 or res.output.len <= cap) return res.output;
+
+        var safe_id_buf: [96]u8 = undefined;
+        const raw_id = if (res.tool_call_id) |id| (if (id.len > 0) id else "") else "";
+        const base_id = if (raw_id.len > 0) raw_id else "call";
+        var safe_len: usize = 0;
+        for (base_id) |c| {
+            if (safe_len >= safe_id_buf.len) break;
+            const ok = (c >= 'a' and c <= 'z') or (c >= 'A' and c <= 'Z') or (c >= '0' and c <= '9') or c == '_' or c == '-' or c == '.';
+            safe_id_buf[safe_len] = if (ok) c else '_';
+            safe_len += 1;
+        }
+        const safe_id = safe_id_buf[0..safe_len];
+
+        const spill_rel = try std.fmt.allocPrint(allocator, ".nullclaw/tool-outputs/{s}_{d}.txt", .{ safe_id, index });
+        const spill_path = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ self.workspace_dir, spill_rel });
+        var spill_note: []const u8 = "";
+        if (std_compat.fs.openDirAbsolute(self.workspace_dir, .{})) |ws_dir| {
+            defer ws_dir.close();
+            if (ws_dir.makePath(".nullclaw/tool-outputs")) |_| {
+                if (ws_dir.writeFile(.{ .sub_path = spill_rel, .data = res.output })) |_| {
+                    spill_note = spill_path;
+                } else |_| {}
+            } else |_| {}
+        } else |_| {}
+
+        var head_len = cap / 2;
+        while (head_len > 0 and (res.output[head_len] & 0xC0) == 0x80) head_len -= 1;
+        var tail_start = res.output.len - (cap - cap / 2);
+        while (tail_start < res.output.len and (res.output[tail_start] & 0xC0) == 0x80) tail_start += 1;
+        const notice = if (spill_note.len > 0)
+            try std.fmt.allocPrint(allocator, "\n[... truncated {d} chars; full output at {s}]\n", .{ res.output.len - cap, spill_note })
+        else
+            try std.fmt.allocPrint(allocator, "\n[... truncated {d} chars]\n", .{res.output.len - cap});
+        return try std.fmt.allocPrint(allocator, "{s}{s}{s}", .{
+            res.output[0..head_len],
+            notice,
+            res.output[tail_start..],
+        });
+    }
+
+    /// Append one role=tool result per native call before an interrupt reply so
+    /// the next request never carries unanswered `tool_calls`. Completed outputs
+    /// go through the same scrub/redact/budget path as normal native results.
+    fn appendNativeInterruptResults(
+        self: *Agent,
+        arena: std.mem.Allocator,
+        parsed_calls: []const ParsedToolCall,
+        completed: []const ToolExecutionResult,
+    ) !void {
+        for (parsed_calls, 0..) |call, idx| {
+            const output = if (idx < completed.len and completed[idx].output.len > 0)
+                completed[idx].output
+            else
+                "Interrupted by /stop";
+            const scrubbed = try providers.scrubToolOutputNoTruncate(arena, output);
+            const redacted = if (self.redactor) |r| try r.redact(arena, scrubbed) else scrubbed;
+            const budgeted = try self.applyToolResultBudget(arena, .{
+                .name = call.name,
+                .output = redacted,
+                .success = true,
+                .tool_call_id = call.tool_call_id,
+            }, idx);
+            const call_id = call.tool_call_id orelse "";
+            const owned_output = try self.allocator.dupe(u8, budgeted);
+            errdefer self.allocator.free(owned_output);
+            const owned_id = try self.allocator.dupe(u8, call_id);
+            errdefer self.allocator.free(owned_id);
+            const owned_name = try self.allocator.dupe(u8, call.name);
+            try self.appendOwnedHistoryMessage(.{
+                .role = .tool,
+                .content = owned_output,
+                .tool_call_id = owned_id,
+                .name = owned_name,
+            });
+        }
+    }
+
     fn executeTool(self: *Agent, tool_allocator: std.mem.Allocator, call: ParsedToolCall) ToolExecutionResult {
         if (self.isInterruptRequested()) {
             return .{
@@ -3086,9 +3566,14 @@ pub const Agent = struct {
             };
         }
 
-        // Policy gate: check autonomy and rate limit
+        // Policy gate: check autonomy and rate limit. Rate tracking mutates
+        // shared state, so serialize it across parallel workers.
         if (self.policy) |pol| {
-            if (!pol.canAct()) {
+            policy_action_mu.lock();
+            const can_act = pol.canAct();
+            const allowed = if (can_act) (pol.recordAction() catch true) else true;
+            policy_action_mu.unlock();
+            if (!can_act) {
                 return .{
                     .name = call.name,
                     .output = "Action blocked: agent is in read-only mode",
@@ -3096,7 +3581,6 @@ pub const Agent = struct {
                     .tool_call_id = call.tool_call_id,
                 };
             }
-            const allowed = pol.recordAction() catch true;
             if (!allowed) {
                 return .{
                     .name = call.name,
@@ -3123,7 +3607,7 @@ pub const Agent = struct {
                 ) catch {
                     return .{
                         .name = call.name,
-                        .output = "Invalid arguments JSON",
+                        .output = "invalid_arguments: arguments are not valid JSON",
                         .success = false,
                         .tool_call_id = call.tool_call_id,
                     };
@@ -3135,12 +3619,22 @@ pub const Agent = struct {
                     else => {
                         return .{
                             .name = call.name,
-                            .output = "Arguments must be a JSON object",
+                            .output = "invalid_arguments: arguments must be a JSON object",
                             .success = false,
                             .tool_call_id = call.tool_call_id,
                         };
                     },
                 };
+
+                const validation_msg_opt = tools_mod.schema.validateArguments(tool_allocator, t.parametersJson(), parsed.value) catch null;
+                if (validation_msg_opt) |validation_msg| {
+                    return .{
+                        .name = call.name,
+                        .output = validation_msg,
+                        .success = false,
+                        .tool_call_id = call.tool_call_id,
+                    };
+                }
 
                 if (isExecToolName(call.name)) {
                     if (self.execBlockMessage(args)) |msg| {
@@ -3234,6 +3728,8 @@ pub const Agent = struct {
 
     fn diagnosticText(self: *Agent, allocator: std.mem.Allocator, text: []const u8) []const u8 {
         const r = self.redactor orelse return text;
+        self.redactor_mu.lock();
+        defer self.redactor_mu.unlock();
         return r.redact(allocator, text) catch "[redaction failed]";
     }
 
@@ -3719,6 +4215,16 @@ pub const Agent = struct {
             if (msg.content_parts) |parts| {
                 out[i].content_parts = try redactContentParts(arena, parts, redactor);
             }
+            if (msg.tool_calls) |calls| {
+                if (calls.len > 0) {
+                    const redacted_calls = try arena.alloc(providers.ToolCall, calls.len);
+                    for (calls, 0..) |tc, j| {
+                        redacted_calls[j] = tc;
+                        redacted_calls[j].arguments = try redactToolArgumentsJson(arena, redactor, tc.arguments);
+                    }
+                    out[i].tool_calls = redacted_calls;
+                }
+            }
         }
         return out;
     }
@@ -3814,17 +4320,28 @@ pub const Agent = struct {
         if (resp.reasoning_content) |rc| {
             if (rc.len > 0) self.allocator.free(rc);
         }
+        for (resp.reasoning_blocks) |rb| {
+            self.allocator.free(rb.thinking);
+            self.allocator.free(rb.signature);
+        }
+        if (resp.reasoning_blocks.len > 0) self.allocator.free(resp.reasoning_blocks);
         // Mark as consumed to prevent double-free
         resp.content = null;
         resp.tool_calls = &.{};
         resp.provider = "";
         resp.model = "";
         resp.reasoning_content = null;
+        resp.reasoning_blocks = &.{};
     }
 
     /// Trim history to prevent unbounded growth.
     fn trimHistory(self: *Agent) void {
         compaction.trimHistory(self.allocator, &self.history, self.max_history_messages);
+        // Never start the retained window with an orphaned tool result.
+        while (self.history.items.len > 2 and self.history.items[1].role == .tool) {
+            const orphan = self.history.orderedRemove(1);
+            orphan.deinit(self.allocator);
+        }
     }
 
     /// Run a single message through the agent and return the response.
@@ -3842,6 +4359,8 @@ pub const Agent = struct {
         self.system_prompt_has_conversation_context = false;
         self.system_prompt_conversation_context_fingerprint = null;
         self.workspace_prompt_fingerprint = null;
+        if (self.shown_sections) |*map| map.deinit();
+        self.shown_sections = null;
         if (self.redactor) |r| r.reset();
     }
 
@@ -8435,18 +8954,26 @@ test "should_skip_tools_memory_store_duplicate skips only tools-related memory_s
     try std.testing.expect(!Agent.should_skip_tools_memory_store_duplicate(allocator, false, calls[1]));
 }
 
-test "toolCallDedupFingerprint prefers tool_call_id over arguments" {
+test "toolCallDedupFingerprint uses name and arguments, not call ids" {
     const call_a = ParsedToolCall{
         .name = "shell",
         .arguments_json = "{\"command\":\"pwd\"}",
         .tool_call_id = "call_abc",
     };
-    const call_b = ParsedToolCall{
+    const call_same_args_other_id = ParsedToolCall{
+        .name = "shell",
+        .arguments_json = "{\"command\":\"pwd\"}",
+        .tool_call_id = "call_xyz",
+    };
+    const call_same_id_other_args = ParsedToolCall{
         .name = "shell",
         .arguments_json = "{\"command\":\"ls\"}",
         .tool_call_id = "call_abc",
     };
-    try std.testing.expectEqual(Agent.toolCallDedupFingerprint(call_a), Agent.toolCallDedupFingerprint(call_b));
+    // Same name+args replay the cached result even when the id differs.
+    try std.testing.expectEqual(Agent.toolCallDedupFingerprint(call_a), Agent.toolCallDedupFingerprint(call_same_args_other_id));
+    // A different invocation is never deduplicated by a shared id.
+    try std.testing.expect(Agent.toolCallDedupFingerprint(call_a) != Agent.toolCallDedupFingerprint(call_same_id_other_args));
 }
 
 test "rememberToolCallResultInTurn reuses repeated calls in same batch" {
@@ -8497,7 +9024,7 @@ test "rememberToolCallResultInTurn preserves failed result for replayed tool_cal
     };
     const replayed_call = ParsedToolCall{
         .name = "shell",
-        .arguments_json = "{\"command\":\"curl https://example.com --retry 2\"}",
+        .arguments_json = "{\"command\":\"curl https://example.com\"}",
         .tool_call_id = "call_retry_me",
     };
 
@@ -9428,23 +9955,12 @@ test "Agent shell failure with normalized output does not poison next turn" {
         }
 
         fn captureToolResultMessage(self: *Self, messages: []const ChatMessage) void {
-            const start_marker = "<tool_result name=\"shell\" status=\"error\">";
-            const end_marker = "</tool_result>";
-
             for (messages) |msg| {
-                if (msg.role != .user) continue;
-                if (std.mem.indexOf(u8, msg.content, "[Tool results]") == null) continue;
-
+                if (msg.role != .tool) continue;
                 self.saw_tool_results = true;
-                self.saw_error_tool_result = std.mem.indexOf(u8, msg.content, "<tool_result name=\"shell\" status=\"error\">") != null;
+                self.saw_error_tool_result = std.mem.startsWith(u8, msg.content, "error:");
                 self.saw_valid_utf8_tool_results = std.unicode.utf8ValidateSlice(msg.content);
-                if (std.mem.indexOf(u8, msg.content, start_marker)) |start_idx| {
-                    const body_start = start_idx + start_marker.len;
-                    if (std.mem.indexOf(u8, msg.content[body_start..], end_marker)) |end_rel| {
-                        const body = std.mem.trim(u8, msg.content[body_start .. body_start + end_rel], " \t\r\n");
-                        self.saw_non_empty_error_tool_result = body.len > 0;
-                    }
-                }
+                self.saw_non_empty_error_tool_result = std.mem.trim(u8, msg.content, " \t\r\n").len > 0;
                 break;
             }
         }
@@ -10903,9 +11419,9 @@ test "filterToolsForPromptText empty group excludes MCP tools" {
     try std.testing.expectEqualStrings("shell", result[0].name());
 }
 
-test "Agent system prompt keeps parameters when streaming disables native tool schemas" {
-    // Regression: streaming turns send tools=null, so the text prompt must keep
-    // Parameters even if the provider supports native tools.
+test "Agent streaming keeps native tool schemas and prompt note" {
+    // Phase 1 (W3): streaming turns send the tools array and the prompt uses
+    // the native-tools note instead of XML Parameters blocks.
     const StreamingPromptCapture = struct {
         captured_system: ?[]u8 = null,
         capture_alloc: std.mem.Allocator,
@@ -10935,7 +11451,7 @@ test "Agent system prompt keeps parameters when streaming disables native tool s
             callback: providers.StreamCallback,
             callback_ctx: *anyopaque,
         ) anyerror!providers.StreamChatResult {
-            try std.testing.expect(request.tools == null);
+            try std.testing.expect(request.tools != null);
             const self: *@This() = @ptrCast(@alignCast(ptr));
             for (request.messages) |msg| {
                 if (msg.role == .system) {
@@ -11005,7 +11521,8 @@ test "Agent system prompt keeps parameters when streaming disables native tool s
     try std.testing.expect(provider_state.captured_system != null);
     const captured = provider_state.captured_system.?;
     try std.testing.expect(std.mem.indexOf(u8, captured, "**shell**: shell") != null);
-    try std.testing.expect(std.mem.indexOf(u8, captured, "Parameters: `{}`") != null);
+    try std.testing.expect(std.mem.indexOf(u8, captured, "Tools are provided through the native function-calling interface") != null);
+    try std.testing.expect(std.mem.indexOf(u8, captured, "Parameters: `{}`") == null);
     try std.testing.expect(std.mem.indexOf(u8, captured, "mcp_secret_lookup") == null);
 }
 
@@ -11848,6 +12365,33 @@ test "Agent.redactMessagesForProvider preserves safe image URLs" {
     try std.testing.expectEqualStrings("https://cdn.example.com/public/cat.png", out_parts[0].image_url.url);
 }
 
+test "Agent.redactMessagesForProvider keeps redacted tool-call arguments valid JSON" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    var redactor = redaction.Redactor.init(allocator, .{});
+    defer redactor.deinit();
+
+    const calls = [_]providers.ToolCall{
+        .{
+            .id = "call_1",
+            .name = "pay",
+            .arguments = "{\"card\":4111111111111111,\"note\":\"user\\u0040example.com\"}",
+        },
+    };
+    const messages = [_]ChatMessage{
+        ChatMessage{ .role = .assistant, .content = "", .tool_calls = &calls },
+    };
+
+    const out = try Agent.redactMessagesForProvider(arena.allocator(), &messages, &redactor);
+    const args = out[0].tool_calls.?[0].arguments;
+    try std.testing.expect(std.mem.indexOf(u8, args, "4111111111111111") == null);
+    try std.testing.expect(std.mem.indexOf(u8, args, "example.com") == null);
+    const parsed = try std.json.parseFromSlice(std.json.Value, arena.allocator(), args, .{});
+    try std.testing.expect(parsed.value == .object);
+}
+
 test "Agent.executeTool does not rehydrate redactor placeholders in tool args" {
     // Regression: provider-bound redaction must not become a provider->tool
     // exfiltration channel. Tools receive literal placeholders by default.
@@ -12303,4 +12847,400 @@ test "Agent: redactor scrubs PII in system prompt" {
     // System prompt content must reach provider with email redacted.
     try std.testing.expect(std.mem.indexOf(u8, captured, "[EMAIL_1]") != null);
     try std.testing.expect(std.mem.indexOf(u8, captured, "user@example.com") == null);
+}
+
+// ═══════════════════════════════════════════════════════════════════════════
+// Phase 1 loop tests (native protocol, parallel tools, result budget)
+// ═══════════════════════════════════════════════════════════════════════════
+
+const LoopToolStats = struct {
+    active: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+    max_active: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+};
+
+const LoopSleepTool = struct {
+    const Self = @This();
+    pub const tool_name = "sleep_tool";
+    pub const tool_description = "sleep for given ms then echo a tag";
+    pub const tool_params = "{\"type\":\"object\",\"properties\":{\"ms\":{\"type\":\"integer\"},\"tag\":{\"type\":\"string\"}},\"required\":[\"ms\",\"tag\"]}";
+    pub const vtable = tools_mod.ToolVTable(Self);
+
+    stats: *LoopToolStats,
+
+    fn tool(self: *Self) Tool {
+        return .{ .ptr = @ptrCast(self), .vtable = &vtable };
+    }
+
+    pub fn execute(self: *Self, allocator: std.mem.Allocator, args: tools_mod.JsonObjectMap) !tools_mod.ToolResult {
+        const ms: i64 = if (args.get("ms")) |v| (if (v == .integer) v.integer else 0) else 0;
+        const tag: []const u8 = if (args.get("tag")) |v| (if (v == .string) v.string else "") else "";
+        const now_active = self.stats.active.fetchAdd(1, .monotonic) + 1;
+        var prev_max = self.stats.max_active.load(.monotonic);
+        while (now_active > prev_max) {
+            prev_max = self.stats.max_active.cmpxchgWeak(prev_max, now_active, .monotonic, .monotonic) orelse break;
+        }
+        defer _ = self.stats.active.fetchSub(1, .monotonic);
+        if (ms > 0) std_compat.thread.sleep(@intCast(ms * std.time.ns_per_ms));
+        return .{ .success = true, .output = try allocator.dupe(u8, tag) };
+    }
+};
+
+const LoopBigTool = struct {
+    const Self = @This();
+    pub const tool_name = "big_tool";
+    pub const tool_description = "returns a large output";
+    pub const tool_params = "{\"type\":\"object\",\"properties\":{},\"additionalProperties\":false}";
+    pub const vtable = tools_mod.ToolVTable(Self);
+
+    fn tool(self: *Self) Tool {
+        return .{ .ptr = @ptrCast(self), .vtable = &vtable };
+    }
+
+    pub fn execute(_: *Self, allocator: std.mem.Allocator, _: tools_mod.JsonObjectMap) !tools_mod.ToolResult {
+        const out = try allocator.alloc(u8, 5000);
+        @memset(out, 'x');
+        return .{ .success = true, .output = out };
+    }
+};
+
+const LoopNativeProvider = struct {
+    call_count: usize = 0,
+    expect_order: [2][]const u8 = .{ "slow", "fast" },
+    saw_assistant_calls: usize = 0,
+    saw_tool_results: usize = 0,
+    saw_xml_markup: bool = false,
+
+    fn chatWithSystem(_: *anyopaque, allocator: std.mem.Allocator, _: ?[]const u8, _: []const u8, _: []const u8, _: f64) anyerror![]const u8 {
+        return allocator.dupe(u8, "");
+    }
+
+    fn chat(ptr: *anyopaque, allocator: std.mem.Allocator, request: providers.ChatRequest, _: []const u8, _: f64) anyerror!providers.ChatResponse {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        self.call_count += 1;
+
+        if (self.call_count == 1) {
+            const calls = try allocator.alloc(providers.ToolCall, 2);
+            calls[0] = .{
+                .id = try allocator.dupe(u8, "call_1"),
+                .name = try allocator.dupe(u8, "sleep_tool"),
+                .arguments = try allocator.dupe(u8, "{\"ms\":200,\"tag\":\"slow\"}"),
+            };
+            calls[1] = .{
+                .id = try allocator.dupe(u8, "call_2"),
+                .name = try allocator.dupe(u8, "sleep_tool"),
+                .arguments = try allocator.dupe(u8, "{\"ms\":200,\"tag\":\"fast\"}"),
+            };
+            return .{
+                .content = try allocator.dupe(u8, "working"),
+                .tool_calls = calls,
+                .usage = .{},
+                .model = try allocator.dupe(u8, "test-model"),
+            };
+        }
+
+        // Second round: verify native protocol history shape.
+        var seen_tool_msgs: usize = 0;
+        for (request.messages) |msg| {
+            if (msg.role != .system and (std.mem.indexOf(u8, msg.content, "<tool_call") != null or std.mem.indexOf(u8, msg.content, "<tool_result") != null)) {
+                self.saw_xml_markup = true;
+            }
+            if (msg.role == .assistant) {
+                if (msg.tool_calls) |tc| {
+                    self.saw_assistant_calls = tc.len;
+                    try std.testing.expect(tc.len == 2);
+                    try std.testing.expectEqualStrings("call_1", tc[0].id);
+                    try std.testing.expectEqualStrings("call_2", tc[1].id);
+                }
+            }
+            if (msg.role == .tool) {
+                const expected = self.expect_order[seen_tool_msgs];
+                try std.testing.expectEqualStrings(expected, msg.content);
+                try std.testing.expectEqualStrings(if (seen_tool_msgs == 0) "call_1" else "call_2", msg.tool_call_id.?);
+                seen_tool_msgs += 1;
+            }
+        }
+        self.saw_tool_results = seen_tool_msgs;
+
+        return .{
+            .content = try allocator.dupe(u8, "done"),
+            .tool_calls = &.{},
+            .usage = .{},
+            .model = try allocator.dupe(u8, "test-model"),
+        };
+    }
+
+    fn supportsNativeTools(_: *anyopaque) bool {
+        return true;
+    }
+
+    fn getName(_: *anyopaque) []const u8 {
+        return "loop-native-provider";
+    }
+
+    fn deinitFn(_: *anyopaque) void {}
+};
+
+test "loop: parallel tool round preserves result order" {
+    const allocator = std.testing.allocator;
+    var provider_state = LoopNativeProvider{ .expect_order = .{ "slow", "fast" } };
+    const vtable = Provider.VTable{
+        .chatWithSystem = LoopNativeProvider.chatWithSystem,
+        .chat = LoopNativeProvider.chat,
+        .supportsNativeTools = LoopNativeProvider.supportsNativeTools,
+        .getName = LoopNativeProvider.getName,
+        .deinit = LoopNativeProvider.deinitFn,
+    };
+    const provider = Provider{ .ptr = @ptrCast(&provider_state), .vtable = &vtable };
+
+    var stats = LoopToolStats{};
+    var sleep_impl = LoopSleepTool{ .stats = &stats };
+    var par_vtable = tools_mod.ToolVTable(LoopSleepTool);
+    par_vtable.execution_mode = &struct {
+        fn f(_: *anyopaque) tools_mod.ExecutionMode {
+            return .parallel;
+        }
+    }.f;
+    const par_tool = Tool{ .ptr = @ptrCast(&sleep_impl), .vtable = &par_vtable };
+    const tool_list = [_]Tool{par_tool};
+    const specs = try allocator.alloc(ToolSpec, 1);
+    specs[0] = .{ .name = tool_list[0].name(), .description = tool_list[0].description(), .parameters_json = tool_list[0].parametersJson() };
+
+    var noop = observability.NoopObserver{};
+    var agent = Agent{
+        .allocator = allocator,
+        .provider = provider,
+        .tools = &tool_list,
+        .tool_specs = specs,
+        .mem = null,
+        .observer = noop.observer(),
+        .model_name = "test-model",
+        .temperature = 0.7,
+        .workspace_dir = "/tmp",
+        .max_tool_iterations = 4,
+        .max_history_messages = 50,
+        .auto_save = false,
+        .history = .empty,
+        .total_tokens = 0,
+        .has_system_prompt = false,
+        .parallel_tools = true,
+    };
+    defer agent.deinit();
+
+    const response = try agent.turn("go");
+    defer allocator.free(response);
+
+    try std.testing.expectEqualStrings("done", response);
+    try std.testing.expectEqual(@as(usize, 2), provider_state.call_count);
+    try std.testing.expectEqual(@as(usize, 2), provider_state.saw_assistant_calls);
+    try std.testing.expectEqual(@as(usize, 2), provider_state.saw_tool_results);
+    try std.testing.expect(!provider_state.saw_xml_markup);
+    try std.testing.expectEqual(@as(usize, 2), stats.max_active.load(.monotonic));
+}
+
+test "loop: sequential override" {
+    const allocator = std.testing.allocator;
+    var provider_state = LoopNativeProvider{ .expect_order = .{ "slow", "fast" } };
+    const vtable = Provider.VTable{
+        .chatWithSystem = LoopNativeProvider.chatWithSystem,
+        .chat = LoopNativeProvider.chat,
+        .supportsNativeTools = LoopNativeProvider.supportsNativeTools,
+        .getName = LoopNativeProvider.getName,
+        .deinit = LoopNativeProvider.deinitFn,
+    };
+    const provider = Provider{ .ptr = @ptrCast(&provider_state), .vtable = &vtable };
+
+    var stats = LoopToolStats{};
+    var sleep_impl = LoopSleepTool{ .stats = &stats };
+    var seq_vtable = tools_mod.ToolVTable(LoopSleepTool);
+    seq_vtable.execution_mode = &struct {
+        fn f(_: *anyopaque) tools_mod.ExecutionMode {
+            return .sequential;
+        }
+    }.f;
+    const seq_tool = Tool{ .ptr = @ptrCast(&sleep_impl), .vtable = &seq_vtable };
+    const tool_list = [_]Tool{seq_tool};
+    const specs = try allocator.alloc(ToolSpec, 1);
+    specs[0] = .{ .name = tool_list[0].name(), .description = tool_list[0].description(), .parameters_json = tool_list[0].parametersJson() };
+
+    var noop = observability.NoopObserver{};
+    var agent = Agent{
+        .allocator = allocator,
+        .provider = provider,
+        .tools = &tool_list,
+        .tool_specs = specs,
+        .mem = null,
+        .observer = noop.observer(),
+        .model_name = "test-model",
+        .temperature = 0.7,
+        .workspace_dir = "/tmp",
+        .max_tool_iterations = 4,
+        .max_history_messages = 50,
+        .auto_save = false,
+        .history = .empty,
+        .total_tokens = 0,
+        .has_system_prompt = false,
+        .parallel_tools = true,
+    };
+    defer agent.deinit();
+
+    const response = try agent.turn("go");
+    defer allocator.free(response);
+
+    try std.testing.expectEqualStrings("done", response);
+    try std.testing.expectEqual(@as(usize, 2), provider_state.saw_tool_results);
+    try std.testing.expectEqual(@as(usize, 1), stats.max_active.load(.monotonic));
+}
+
+const LoopBigProvider = struct {
+    call_count: usize = 0,
+    captured: ?[]u8 = null,
+
+    fn chatWithSystem(_: *anyopaque, allocator: std.mem.Allocator, _: ?[]const u8, _: []const u8, _: []const u8, _: f64) anyerror![]const u8 {
+        return allocator.dupe(u8, "");
+    }
+
+    fn chat(ptr: *anyopaque, allocator: std.mem.Allocator, request: providers.ChatRequest, _: []const u8, _: f64) anyerror!providers.ChatResponse {
+        const self: *@This() = @ptrCast(@alignCast(ptr));
+        self.call_count += 1;
+        if (self.call_count == 1) {
+            const calls = try allocator.alloc(providers.ToolCall, 1);
+            calls[0] = .{
+                .id = try allocator.dupe(u8, "call_big"),
+                .name = try allocator.dupe(u8, "big_tool"),
+                .arguments = try allocator.dupe(u8, "{}"),
+            };
+            return .{
+                .content = try allocator.dupe(u8, ""),
+                .tool_calls = calls,
+                .usage = .{},
+                .model = try allocator.dupe(u8, "test-model"),
+            };
+        }
+        for (request.messages) |msg| {
+            if (msg.role == .tool) {
+                if (self.captured) |old| allocator.free(old);
+                self.captured = try allocator.dupe(u8, msg.content);
+                break;
+            }
+        }
+        return .{
+            .content = try allocator.dupe(u8, "done"),
+            .tool_calls = &.{},
+            .usage = .{},
+            .model = try allocator.dupe(u8, "test-model"),
+        };
+    }
+
+    fn supportsNativeTools(_: *anyopaque) bool {
+        return true;
+    }
+
+    fn getName(_: *anyopaque) []const u8 {
+        return "loop-big-provider";
+    }
+
+    fn deinitFn(_: *anyopaque) void {}
+};
+
+test "loop: result budget keeps UTF-8 boundaries" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
+    defer allocator.free(workspace);
+
+    var noop = observability.NoopObserver{};
+    var agent = Agent{
+        .allocator = allocator,
+        .provider = undefined,
+        .tools = &.{},
+        .tool_specs = &.{},
+        .mem = null,
+        .observer = noop.observer(),
+        .model_name = "m",
+        .temperature = 0.0,
+        .workspace_dir = workspace,
+        .max_tool_iterations = 1,
+        .max_history_messages = 1,
+        .auto_save = false,
+        .max_tool_result_chars = 400,
+    };
+
+    var big: std.ArrayListUnmanaged(u8) = .empty;
+    defer big.deinit(allocator);
+    for (0..1700) |_| try big.appendSlice(allocator, "\u{20ac}");
+
+    var result_arena = std.heap.ArenaAllocator.init(allocator);
+    defer result_arena.deinit();
+    const out = try agent.applyToolResultBudget(result_arena.allocator(), .{
+        .name = "big_tool",
+        .output = big.items,
+        .success = true,
+        .tool_call_id = "call_utf8",
+    }, 0);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(out));
+    try std.testing.expect(std.mem.indexOf(u8, out, "[... truncated") != null);
+}
+
+test "loop: result budget spills and truncates" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try std_compat.fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
+    defer allocator.free(workspace);
+
+    var provider_state = LoopBigProvider{};
+    defer if (provider_state.captured) |c| allocator.free(c);
+    const vtable = Provider.VTable{
+        .chatWithSystem = LoopBigProvider.chatWithSystem,
+        .chat = LoopBigProvider.chat,
+        .supportsNativeTools = LoopBigProvider.supportsNativeTools,
+        .getName = LoopBigProvider.getName,
+        .deinit = LoopBigProvider.deinitFn,
+    };
+    const provider = Provider{ .ptr = @ptrCast(&provider_state), .vtable = &vtable };
+
+    var big_impl = LoopBigTool{};
+    const tool_list = [_]Tool{big_impl.tool()};
+    const specs = try allocator.alloc(ToolSpec, 1);
+    specs[0] = .{ .name = tool_list[0].name(), .description = tool_list[0].description(), .parameters_json = tool_list[0].parametersJson() };
+
+    var noop = observability.NoopObserver{};
+    var agent = Agent{
+        .allocator = allocator,
+        .provider = provider,
+        .tools = &tool_list,
+        .tool_specs = specs,
+        .mem = null,
+        .observer = noop.observer(),
+        .model_name = "test-model",
+        .temperature = 0.7,
+        .workspace_dir = workspace,
+        .max_tool_iterations = 4,
+        .max_history_messages = 50,
+        .auto_save = false,
+        .history = .empty,
+        .total_tokens = 0,
+        .has_system_prompt = false,
+        .max_tool_result_chars = 400,
+    };
+    defer agent.deinit();
+
+    const response = try agent.turn("go");
+    defer allocator.free(response);
+    try std.testing.expectEqualStrings("done", response);
+    const content = provider_state.captured orelse return error.TestUnexpectedResult;
+    try std.testing.expect(content.len < 800);
+    try std.testing.expect(std.mem.indexOf(u8, content, "[... truncated") != null);
+    const note_idx = std.mem.indexOf(u8, content, "full output at ").?;
+    const path_start = note_idx + "full output at ".len;
+    const path_end_rel = std.mem.indexOfScalar(u8, content[path_start..], ']').?;
+    const spill_path = content[path_start .. path_start + path_end_rel];
+
+    const file = try std_compat.fs.openFileAbsolute(spill_path, .{});
+    defer file.close();
+    const spilled = try file.readToEndAlloc(allocator, 10000);
+    defer allocator.free(spilled);
+    try std.testing.expectEqual(@as(usize, 5000), spilled.len);
+    try std.testing.expect(spilled[0] == 'x');
 }

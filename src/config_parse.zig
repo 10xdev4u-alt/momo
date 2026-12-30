@@ -1752,6 +1752,12 @@ pub fn parseJson(self: *Config, content: []const u8) !void {
             if (ag.object.get("parallel_tools")) |v| {
                 if (v == .bool) self.agent.parallel_tools = v.bool;
             }
+            if (ag.object.get("max_tool_result_chars")) |v| {
+                if (v == .integer and v.integer >= 0) self.agent.max_tool_result_chars = @intCast(v.integer);
+            }
+            if (ag.object.get("prompt_style")) |v| {
+                if (v == .string) self.agent.prompt_style = try self.allocator.dupe(u8, v.string);
+            }
             if (ag.object.get("tool_dispatcher")) |v| {
                 if (v == .string) self.agent.tool_dispatcher = try self.allocator.dupe(u8, v.string);
             }

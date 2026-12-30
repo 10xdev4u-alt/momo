@@ -173,6 +173,13 @@ pub const AnthropicProvider = struct {
         var thinking_parts: std.ArrayListUnmanaged(u8) = .empty;
         defer thinking_parts.deinit(allocator);
 
+        var reasoning_blocks: std.ArrayListUnmanaged(root.ReasoningBlock) = .empty;
+        defer reasoning_blocks.deinit(allocator);
+        errdefer for (reasoning_blocks.items) |block| {
+            allocator.free(block.thinking);
+            allocator.free(block.signature);
+        };
+
         var tool_calls_list: std.ArrayListUnmanaged(ToolCall) = .empty;
 
         if (root_obj.get("content")) |content_arr| {
@@ -182,12 +189,27 @@ pub const AnthropicProvider = struct {
                     const kind = if (obj.get("type")) |t| (if (t == .string) t.string else "") else "";
 
                     if (std.mem.eql(u8, kind, "thinking")) {
-                        if (obj.get("thinking")) |thinking| {
-                            if (thinking == .string and thinking.string.len > 0) {
-                                if (thinking_parts.items.len > 0) {
-                                    try thinking_parts.append(allocator, '\n');
-                                }
-                                try thinking_parts.appendSlice(allocator, thinking.string);
+                        const thinking_text = if (obj.get("thinking")) |thinking| (if (thinking == .string) thinking.string else "") else "";
+                        const signature = if (obj.get("signature")) |sig| (if (sig == .string) sig.string else "") else "";
+                        if (thinking_text.len > 0) {
+                            if (thinking_parts.items.len > 0) {
+                                try thinking_parts.append(allocator, '\n');
+                            }
+                            try thinking_parts.appendSlice(allocator, thinking_text);
+                            if (signature.len > 0) {
+                                const thinking_copy = try allocator.dupe(u8, thinking_text);
+                                const signature_copy = allocator.dupe(u8, signature) catch |err| {
+                                    allocator.free(thinking_copy);
+                                    return err;
+                                };
+                                reasoning_blocks.append(allocator, .{
+                                    .thinking = thinking_copy,
+                                    .signature = signature_copy,
+                                }) catch |err| {
+                                    allocator.free(thinking_copy);
+                                    allocator.free(signature_copy);
+                                    return err;
+                                };
                             }
                         }
                     } else if (std.mem.eql(u8, kind, "text")) {
@@ -242,6 +264,7 @@ pub const AnthropicProvider = struct {
         return .{
             .content = if (text_parts.items.len > 0) try text_parts.toOwnedSlice(allocator) else null,
             .reasoning_content = if (thinking_parts.items.len > 0) try thinking_parts.toOwnedSlice(allocator) else null,
+            .reasoning_blocks = if (reasoning_blocks.items.len > 0) try reasoning_blocks.toOwnedSlice(allocator) else &.{},
             .tool_calls = try tool_calls_list.toOwnedSlice(allocator),
             .usage = usage,
             .model = try allocator.dupe(u8, model_str),
@@ -452,6 +475,113 @@ fn serializeAnthropicContent(buf: *std.ArrayListUnmanaged(u8), allocator: std.me
     }
 }
 
+
+/// Serialize the non-system messages array for Anthropic.
+/// - assistant messages with native tool calls become `tool_use` content blocks
+/// - tool results become `tool_result` blocks inside a user message (consecutive
+///   tool results are merged into one user message)
+fn serializeAnthropicMessages(
+    buf: *std.ArrayListUnmanaged(u8),
+    allocator: std.mem.Allocator,
+    messages: []const ChatMessage,
+) !void {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < messages.len) {
+        const msg = messages[i];
+        if (msg.role == .system) {
+            i += 1;
+            continue;
+        }
+        if (count > 0) try buf.append(allocator, ',');
+        count += 1;
+
+        if (msg.role == .tool) {
+            try buf.appendSlice(allocator, "{\"role\":\"user\",\"content\":[");
+            var first = true;
+            while (i < messages.len and messages[i].role == .tool) : (i += 1) {
+                if (!first) try buf.append(allocator, ',');
+                first = false;
+                try buf.appendSlice(allocator, "{\"type\":\"tool_result\",\"tool_use_id\":");
+                try root.appendJsonString(buf, allocator, messages[i].tool_call_id orelse messages[i].name orelse "");
+                try buf.appendSlice(allocator, ",\"content\":");
+                try root.appendJsonString(buf, allocator, messages[i].content);
+                try buf.append(allocator, '}');
+            }
+            try buf.appendSlice(allocator, "]}");
+            continue;
+        }
+
+        if (msg.role == .assistant) {
+            if (msg.tool_calls) |calls| {
+                if (calls.len > 0) {
+                    try buf.appendSlice(allocator, "{\"role\":\"assistant\",\"content\":[");
+                    var first = true;
+                    if (msg.reasoning_blocks) |blocks| {
+                        for (blocks) |block| {
+                            if (block.signature.len == 0 or block.thinking.len == 0) continue;
+                            if (!first) try buf.append(allocator, ',');
+                            first = false;
+                            try buf.appendSlice(allocator, "{\"type\":\"thinking\",\"thinking\":");
+                            try root.appendJsonString(buf, allocator, block.thinking);
+                            try buf.appendSlice(allocator, ",\"signature\":");
+                            try root.appendJsonString(buf, allocator, block.signature);
+                            try buf.append(allocator, '}');
+                        }
+                    }
+                    if (msg.content.len > 0) {
+                        if (!first) try buf.append(allocator, ',');
+                        first = false;
+                        try buf.appendSlice(allocator, "{\"type\":\"text\",\"text\":");
+                        try root.appendJsonString(buf, allocator, msg.content);
+                        try buf.append(allocator, '}');
+                    }
+                    for (calls) |call| {
+                        if (!first) try buf.append(allocator, ',');
+                        first = false;
+                        try buf.appendSlice(allocator, "{\"type\":\"tool_use\",\"id\":");
+                        try root.appendJsonString(buf, allocator, call.id);
+                        try buf.appendSlice(allocator, ",\"name\":");
+                        try root.appendJsonString(buf, allocator, call.name);
+                        try buf.appendSlice(allocator, ",\"input\":");
+                        // Only inline a complete JSON object; anything else would
+                        // produce an invalid request body.
+                        const trimmed_args = std.mem.trim(u8, call.arguments, " \t\r\n");
+                        var valid_object = false;
+                        if (trimmed_args.len > 0 and trimmed_args[0] == '{') {
+                            if (std.json.parseFromSlice(std.json.Value, allocator, trimmed_args, .{})) |parsed_args| {
+                                defer parsed_args.deinit();
+                                valid_object = parsed_args.value == .object;
+                            } else |_| {}
+                        }
+                        if (valid_object) {
+                            try buf.appendSlice(allocator, trimmed_args);
+                        } else {
+                            try buf.appendSlice(allocator, "{}");
+                        }
+                        try buf.append(allocator, '}');
+                    }
+                    try buf.appendSlice(allocator, "]}");
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+
+        const role_str: []const u8 = switch (msg.role) {
+            .user, .tool => "user",
+            .assistant => "assistant",
+            .system => unreachable,
+        };
+        try buf.appendSlice(allocator, "{\"role\":\"");
+        try buf.appendSlice(allocator, role_str);
+        try buf.appendSlice(allocator, "\",\"content\":");
+        try serializeAnthropicContent(buf, allocator, msg);
+        try buf.append(allocator, '}');
+        i += 1;
+    }
+}
+
 /// Build a full chat request JSON body from a ChatRequest (Anthropic messages format).
 /// System messages are extracted and placed in the top-level "system" field.
 /// User/assistant/tool messages go in the "messages" array.
@@ -487,23 +617,7 @@ fn buildChatRequestBody(
     }
 
     try buf.appendSlice(allocator, ",\"messages\":[");
-    var count: usize = 0;
-    for (request.messages) |msg| {
-        if (msg.role == .system) continue;
-        if (count > 0) try buf.append(allocator, ',');
-        count += 1;
-        // Anthropic only supports "user" and "assistant" roles in messages
-        const role_str: []const u8 = switch (msg.role) {
-            .user, .tool => "user",
-            .assistant => "assistant",
-            .system => unreachable,
-        };
-        try buf.appendSlice(allocator, "{\"role\":\"");
-        try buf.appendSlice(allocator, role_str);
-        try buf.appendSlice(allocator, "\",\"content\":");
-        try serializeAnthropicContent(&buf, allocator, msg);
-        try buf.append(allocator, '}');
-    }
+    try serializeAnthropicMessages(&buf, allocator, request.messages);
 
     try buf.append(allocator, ']');
 
@@ -552,22 +666,7 @@ fn buildStreamingChatRequestBody(
     }
 
     try buf.appendSlice(allocator, ",\"messages\":[");
-    var count: usize = 0;
-    for (request.messages) |msg| {
-        if (msg.role == .system) continue;
-        if (count > 0) try buf.append(allocator, ',');
-        count += 1;
-        const role_str: []const u8 = switch (msg.role) {
-            .user, .tool => "user",
-            .assistant => "assistant",
-            .system => unreachable,
-        };
-        try buf.appendSlice(allocator, "{\"role\":\"");
-        try buf.appendSlice(allocator, role_str);
-        try buf.appendSlice(allocator, "\",\"content\":");
-        try serializeAnthropicContent(&buf, allocator, msg);
-        try buf.append(allocator, '}');
-    }
+    try serializeAnthropicMessages(&buf, allocator, request.messages);
 
     try buf.append(allocator, ']');
 
@@ -1282,4 +1381,41 @@ test "buildStreamingChatRequestBody with content_parts serializes correctly" {
     try std.testing.expect(std.mem.indexOf(u8, body, "\"stream\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"type\":\"image\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "AAAA") != null);
+}
+
+test "anthropic: tool_use/tool_result blocks" {
+    const allocator = std.testing.allocator;
+    const calls = [_]ToolCall{
+        .{ .id = "toolu_1", .name = "file_read", .arguments = "{\"path\":\"README.md\"}" },
+    };
+    const msgs = [_]ChatMessage{
+        ChatMessage.system("sys"),
+        ChatMessage.user("read it"),
+        ChatMessage.assistantWithToolCalls("checking", &calls),
+        .{ .role = .tool, .content = "line one", .tool_call_id = "toolu_1", .name = "file_read" },
+    };
+    const body = try buildChatRequestBody(allocator, .{ .messages = &msgs }, "claude-sonnet-4", 0.7);
+    defer allocator.free(body);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    defer parsed.deinit();
+    const arr = parsed.value.object.get("messages").?.array;
+    try std.testing.expectEqual(@as(usize, 3), arr.items.len);
+
+    const assistant = arr.items[1].object;
+    try std.testing.expectEqualStrings("assistant", assistant.get("role").?.string);
+    const blocks = assistant.get("content").?.array;
+    try std.testing.expectEqualStrings("text", blocks.items[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("checking", blocks.items[0].object.get("text").?.string);
+    try std.testing.expectEqualStrings("tool_use", blocks.items[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("toolu_1", blocks.items[1].object.get("id").?.string);
+    try std.testing.expectEqualStrings("file_read", blocks.items[1].object.get("name").?.string);
+    try std.testing.expectEqualStrings("README.md", blocks.items[1].object.get("input").?.object.get("path").?.string);
+
+    const tool_msg = arr.items[2].object;
+    try std.testing.expectEqualStrings("user", tool_msg.get("role").?.string);
+    const tool_blocks = tool_msg.get("content").?.array;
+    try std.testing.expectEqualStrings("tool_result", tool_blocks.items[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("toolu_1", tool_blocks.items[0].object.get("tool_use_id").?.string);
+    try std.testing.expectEqualStrings("line one", tool_blocks.items[0].object.get("content").?.string);
 }

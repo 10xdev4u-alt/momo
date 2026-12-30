@@ -200,6 +200,12 @@ fn eqlLowercase(input: []const u8, kw: []const u8) bool {
 /// task lists from Vikunja) while still bounding pathological cases.
 const MAX_TOOL_OUTPUT_CHARS: usize = 100_000;
 
+/// Scrub credentials from tool execution output without truncating it.
+/// Returns an owned slice. Caller must free.
+pub fn scrubToolOutputNoTruncate(allocator: std.mem.Allocator, input: []const u8) ![]u8 {
+    return scrubSecretPatterns(allocator, input);
+}
+
 /// Scrub credentials from tool execution output and truncate if too long.
 /// Returns an owned slice. Caller must free.
 pub fn scrubToolOutput(allocator: std.mem.Allocator, input: []const u8) ![]u8 {

@@ -477,6 +477,23 @@ pub fn convertToolsAnthropic(buf: *std.ArrayListUnmanaged(u8), allocator: std.me
     try buf.append(allocator, ']');
 }
 
+/// Append an assistant message's native tool calls in OpenAI chat-completions
+/// format: `,"tool_calls":[{"id":…,"type":"function","function":{"name":…,"arguments":"…"}}]`.
+pub fn appendToolCallsOpenAI(buf: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, calls: []const root.ToolCall) !void {
+    try buf.appendSlice(allocator, ",\"tool_calls\":[");
+    for (calls, 0..) |call, i| {
+        if (i > 0) try buf.append(allocator, ',');
+        try buf.appendSlice(allocator, "{\"id\":");
+        try json_util.appendJsonString(buf, allocator, call.id);
+        try buf.appendSlice(allocator, ",\"type\":\"function\",\"function\":{\"name\":");
+        try json_util.appendJsonString(buf, allocator, call.name);
+        try buf.appendSlice(allocator, ",\"arguments\":");
+        try json_util.appendJsonString(buf, allocator, call.arguments);
+        try buf.appendSlice(allocator, "}}");
+    }
+    try buf.append(allocator, ']');
+}
+
 /// Serialize tool definitions into a Responses-API-format JSON array, appending directly into `buf`.
 /// Format: [{"type":"function","name":"...","description":"...","parameters":{...}}]
 /// Note: flat format — no nested "function" wrapper (unlike OpenAI format).

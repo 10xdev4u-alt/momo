@@ -30,6 +30,7 @@ pub const helpers = @import("helpers.zig");
 // Re-exports from scrub.zig
 pub const scrubSecretPatterns = scrub.scrubSecretPatterns;
 pub const scrubToolOutput = scrub.scrubToolOutput;
+pub const scrubToolOutputNoTruncate = scrub.scrubToolOutputNoTruncate;
 pub const sanitizeApiError = scrub.sanitizeApiError;
 pub const setApiErrorLimitOverride = scrub.setApiErrorLimitOverride;
 pub const clearLastApiErrorDetail = api_error_details.clear;
@@ -59,6 +60,7 @@ pub const convertToolsOpenAI = helpers.convertToolsOpenAI;
 pub const serializeMessageContent = helpers.serializeMessageContent;
 pub const serializeContentPart = helpers.serializeContentPart;
 pub const convertToolsAnthropic = helpers.convertToolsAnthropic;
+pub const appendToolCallsOpenAI = helpers.appendToolCallsOpenAI;
 pub const convertToolsResponses = helpers.convertToolsResponses;
 pub const curlPostTimed = helpers.curlPostTimed;
 pub const curlPostFormTimed = helpers.curlPostFormTimed;
@@ -152,6 +154,14 @@ pub const Role = enum {
     }
 };
 
+/// A signed thinking block emitted by a reasoning model (Anthropic extended
+/// thinking). Must be replayed unchanged on the assistant turn that carries
+/// `tool_use` blocks when manual thinking is enabled.
+pub const ReasoningBlock = struct {
+    thinking: []const u8,
+    signature: []const u8,
+};
+
 /// A single message in a conversation.
 pub const ChatMessage = struct {
     role: Role,
@@ -163,9 +173,18 @@ pub const ChatMessage = struct {
     /// Optional multimodal content parts (images, etc.). When set, providers
     /// serialize these instead of the plain `content` field.
     content_parts: ?[]const ContentPart = null,
+    /// Native tool calls emitted by an assistant message (OpenAI `tool_calls`,
+    /// Anthropic `tool_use`, Gemini `functionCall`).
+    tool_calls: ?[]const ToolCall = null,
+    /// Signed thinking blocks for assistant messages (Anthropic extended thinking).
+    reasoning_blocks: ?[]const ReasoningBlock = null,
 
     pub fn system(content: []const u8) ChatMessage {
         return .{ .role = .system, .content = content };
+    }
+
+    pub fn assistantWithToolCalls(content: []const u8, tool_calls: []const ToolCall) ChatMessage {
+        return .{ .role = .assistant, .content = content, .tool_calls = tool_calls };
     }
 
     pub fn user(content: []const u8) ChatMessage {
@@ -205,6 +224,8 @@ pub const ChatResponse = struct {
     model: []const u8 = "",
     /// Optional reasoning/thinking content from models that support it (e.g. Claude extended thinking).
     reasoning_content: ?[]const u8 = null,
+    /// Signed thinking blocks to replay on the next assistant tool-use turn.
+    reasoning_blocks: []const ReasoningBlock = &.{},
 
     /// True when the LLM wants to invoke at least one tool.
     pub fn hasToolCalls(self: ChatResponse) bool {
@@ -227,12 +248,18 @@ pub const ChatResponse = struct {
             allocator.free(tc.arguments);
         }
         allocator.free(self.tool_calls);
+        for (self.reasoning_blocks) |rb| {
+            allocator.free(rb.thinking);
+            allocator.free(rb.signature);
+        }
+        if (self.reasoning_blocks.len > 0) allocator.free(self.reasoning_blocks);
         self.content = null;
         self.tool_calls = &.{};
         self.usage = .{};
         self.provider = "";
         self.model = "";
         self.reasoning_content = null;
+        self.reasoning_blocks = &.{};
     }
 };
 
@@ -274,6 +301,8 @@ pub const StreamChatResult = struct {
     reasoning_content: ?[]const u8 = null,
     usage: TokenUsage = .{},
     model: []const u8 = "",
+    /// Native tool calls assembled from streamed tool-call deltas (owned).
+    tool_calls: []const ToolCall = &.{},
 };
 
 pub fn shouldRecoverPartialStream(accumulated_len: usize, saw_done: bool) bool {
@@ -291,6 +320,12 @@ pub fn freeStreamUnusedChatResponseFields(allocator: std.mem.Allocator, response
     if (response.reasoning_content) |rc| {
         if (rc.len > 0) allocator.free(rc);
     }
+    for (response.reasoning_blocks) |rb| {
+        allocator.free(rb.thinking);
+        allocator.free(rb.signature);
+    }
+    if (response.reasoning_blocks.len > 0) allocator.free(response.reasoning_blocks);
+    response.reasoning_blocks = &.{};
     response.tool_calls = &.{};
     response.provider = "";
     response.reasoning_content = null;
@@ -310,12 +345,15 @@ pub fn emitChatResponseAsStream(
         }
     }
     callback(callback_ctx, StreamChunk.finalChunk());
+    const tool_calls = response.tool_calls;
+    response.tool_calls = &.{};
     freeStreamUnusedChatResponseFields(allocator, response);
     return .{
         .content = response.content,
         .reasoning_content = reasoning_content,
         .usage = response.usage,
         .model = response.model,
+        .tool_calls = tool_calls,
     };
 }
 
@@ -893,6 +931,15 @@ test "emitChatResponseAsStream frees unused chat response fields" {
     defer if (result.content) |content| allocator.free(content);
     defer if (result.reasoning_content) |reasoning| allocator.free(reasoning);
     defer if (result.model.len > 0) allocator.free(result.model);
+    defer {
+        for (result.tool_calls) |tc| {
+            allocator.free(tc.id);
+            allocator.free(tc.name);
+            allocator.free(tc.arguments);
+        }
+        if (result.tool_calls.len > 0) allocator.free(result.tool_calls);
+    }
+    try std.testing.expectEqual(@as(usize, 1), result.tool_calls.len);
 
     try std.testing.expectEqual(@as(usize, 1), ctx.text_count);
     try std.testing.expect(ctx.saw_final);

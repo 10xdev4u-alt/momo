@@ -10,7 +10,7 @@ Want a simpler way to install and configure nullclaw with a UI? Try [nullhub](ht
 
 <p align="center">
   <strong>Null overhead. Null compromise. 100% Zig. 100% Agnostic.</strong><br>
-  <strong>678 KB binary. ~1 MB RAM. Boots in <2 ms. Runs on anything with a CPU.</strong>
+  <strong>5.5 MB binary (measured ReleaseSmall, x86_64-linux). ~1 MB RAM. Boots in <2 ms. Runs on anything with a CPU.</strong>
 </p>
 
 <p align="center">
@@ -26,12 +26,12 @@ The smallest fully autonomous AI assistant infrastructure — a static Zig binar
 Docs: [English](docs/en/README.md) · [中文](docs/zh/README.md) · [Contributing](CONTRIBUTING.md) · [Discord](https://discord.gg/Bfmdua22Ud)
 
 ```
-678 KB binary · <2 ms startup · 5,300+ tests · 50+ providers · 19 channels · Pluggable everything
+5.5 MB binary · <2 ms startup · 7,500+ tests · 50+ providers · 19 channels · Pluggable everything
 ```
 
 ### Features
 
-- **Impossibly Small:** 678 KB static binary — no runtime, no VM, no framework overhead.
+- **Small:** 5.5 MB static binary (measured ReleaseSmall build, x86_64-linux; the earlier 678 KB figure does not reproduce from the current checkout) — no runtime, no VM, no framework overhead.
 - **Near-Zero Memory:** ~1 MB peak RSS. Runs comfortably on the cheapest ARM SBCs and microcontrollers.
 - **Instant Startup:** <2 ms on Apple Silicon, <8 ms on a 0.8 GHz edge core.
 - **True Portability:** Single self-contained binary across ARM, x86, and RISC-V. Drop it anywhere, it just runs.
@@ -53,7 +53,7 @@ Local machine benchmark (macOS arm64, Feb 2026), normalized for 0.8 GHz edge har
 | **Language** | TypeScript | Python | Go | Rust | **Zig** |
 | **RAM** | > 1 GB | > 100 MB | < 10 MB | < 5 MB | **~1 MB** |
 | **Startup (0.8 GHz)** | > 500 s | > 30 s | < 1 s | < 10 ms | **< 8 ms** |
-| **Binary Size** | ~28 MB (dist) | N/A (Scripts) | ~8 MB | ~8.8 MB | **678 KB** |
+| **Binary Size** | ~28 MB (dist) | N/A (Scripts) | ~8 MB | ~8.8 MB | **5.5 MB** |
 | **Tests** | — | — | — | 1,017 | **5,300+** |
 | **Source Files** | ~400+ | — | — | ~120 | **~230** |
 | **Cost** | Mac Mini $599 | Linux SBC ~$50 | Linux Board $10 | Any $10 hardware | **Any $5 hardware** |
@@ -867,8 +867,8 @@ Build and tests are pinned to **Zig 0.16.0**.
 
 ```bash
 zig build                          # Dev build
-zig build -Doptimize=ReleaseSmall  # Release build (678 KB)
-zig build test --summary all       # 5,300+ tests
+zig build -Doptimize=ReleaseSmall  # Release build (5.5 MB measured, x86_64-linux)
+zig build test --summary all       # 7,500+ tests
 ```
 
 ### Channel Flow Coverage
@@ -888,7 +888,7 @@ Language:     Zig 0.16.0
 Source files: ~250
 Lines of code: ~249,000
 Tests:        5,300+
-Binary:       678 KB (ReleaseSmall)
+Binary:       5.5 MB (ReleaseSmall, measured 5,549,712 bytes on x86_64-linux)
 Peak RSS:     ~1 MB
 Startup:      <2 ms (Apple Silicon)
 Dependencies: 0 (besides libc + optional SQLite)

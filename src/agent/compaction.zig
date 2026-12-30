@@ -71,6 +71,11 @@ pub fn tokenEstimate(history: []const OwnedMessage) u64 {
     var total_chars: u64 = 0;
     for (history) |*msg| {
         total_chars += msg.content.len;
+        if (msg.tool_call_id) |id| total_chars += id.len;
+        if (msg.name) |name| total_chars += name.len;
+        for (msg.tool_calls) |tc| {
+            total_chars += tc.id.len + tc.name.len + tc.arguments.len;
+        }
     }
     return (total_chars + 3) / 4;
 }
@@ -634,6 +639,34 @@ test "tokenEstimate with messages" {
     });
 
     try std.testing.expectEqual(@as(u64, 3), tokenEstimate(agent.history.items));
+}
+
+test "tokenEstimate counts tool-call and tool-result metadata" {
+    const allocator = std.testing.allocator;
+    var agent = try makeTestAgent(allocator);
+    defer agent.deinit();
+
+    const calls = [_]providers.ToolCall{
+        .{
+            .id = try allocator.dupe(u8, "call_1"),
+            .name = try allocator.dupe(u8, "read"),
+            .arguments = try allocator.dupe(u8, "{\"path\":\"a\"}"),
+        },
+    };
+    try agent.history.append(allocator, .{
+        .role = .assistant,
+        .content = try allocator.dupe(u8, "abcd"),
+        .tool_calls = try allocator.dupe(providers.ToolCall, &calls),
+    });
+    try agent.history.append(allocator, .{
+        .role = .tool,
+        .content = try allocator.dupe(u8, "xy"),
+        .tool_call_id = try allocator.dupe(u8, "call_1"),
+        .name = try allocator.dupe(u8, "read"),
+    });
+
+    // 4 + 2 + (6+4+14) + (6+4) = 40 chars => (40 + 3) / 4 = 10
+    try std.testing.expectEqual(@as(u64, 10), tokenEstimate(agent.history.items));
 }
 
 test "tokenEstimate heuristic accuracy" {
