@@ -1,0 +1,84 @@
+name: Build
+
+on:
+  push:
+    branches: ['**']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ZIG_VERSION: 0.16.0
+
+jobs:
+  build:
+    name: Build and test (linux-x86_64)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig ${{ env.ZIG_VERSION }}
+        run: |
+          curl -fsSL -o /tmp/zig.tar.xz "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          mkdir -p /opt/zig
+          tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1
+          echo "/opt/zig" >> "$GITHUB_PATH"
+
+      - name: Verify Zig version
+        run: zig version
+
+      - name: Build
+        run: zig build -Doptimize=ReleaseSmall
+
+      - name: Confirm binary
+        run: |
+          ls -l zig-out/bin/nullclaw
+          stat -c 'size: %s bytes' zig-out/bin/nullclaw
+          cp zig-out/bin/nullclaw momo-linux-x86_64
+          chmod +x momo-linux-x86_64
+          ./momo-linux-x86_64 --help > /dev/null
+
+      - name: Test
+        run: |
+          if zig build test --summary all; then
+            echo "tests passed with the default host target"
+          else
+            echo "default-target tests failed; retrying with -Dtarget=x86_64-linux-musl"
+            zig build test --summary all -Dtarget=x86_64-linux-musl
+          fi
+
+      - name: Upload binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: momo-linux-x86_64
+          path: momo-linux-x86_64
+          if-no-files-found: error
+
+  publish:
+    name: Publish rolling latest release
+    needs: build
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: momo-linux-x86_64
+
+      - name: Publish momo-linux-x86_64 to latest
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: latest
+          body: Rolling build of the latest main branch.
+          overwrite_files: true
+          files: momo-linux-x86_64

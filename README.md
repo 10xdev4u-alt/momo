@@ -118,7 +118,17 @@ brew install nullclaw
 nullclaw --help
 ```
 
-### 2) Build from source
+### 2) Prebuilt Linux binary (GitHub Actions)
+
+CI builds the release binary on every push and publishes the latest `main` build to the rolling `latest` release tag, so a Linux x86_64 server can pull it without cloning or compiling:
+
+```bash
+curl -L -o /usr/local/bin/momo https://github.com/10xdev4u-alt/momo/releases/download/latest/momo-linux-x86_64 && chmod +x /usr/local/bin/momo && momo --help
+```
+
+See [`docs/ci.md`](docs/ci.md) for what the workflow builds and tests.
+
+### 3) Build from source
 
 > **Prerequisite:** use **Zig 0.16.0** (exact version).
 > Other Zig versions are currently unsupported and may fail to build.
@@ -161,7 +171,7 @@ Then:
 nullclaw --help
 ```
 
-### 3) Run with Docker Compose
+### 4) Run with Docker Compose
 
 The repository includes a Makefile wrapper around Docker Compose for local
 containerized runs.
@@ -207,7 +217,7 @@ make shell
 Only set `NULLCLAW_BIND=0.0.0.0` on trusted networks with pairing, webhook
 secrets, allowlists, and host firewall rules configured.
 
-### 4) Common commands
+### 5) Common commands
 
 ```bash
 
