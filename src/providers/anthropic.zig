@@ -452,6 +452,91 @@ fn serializeAnthropicContent(buf: *std.ArrayListUnmanaged(u8), allocator: std.me
     }
 }
 
+
+/// Serialize the non-system messages array for Anthropic.
+/// - assistant messages with native tool calls become `tool_use` content blocks
+/// - tool results become `tool_result` blocks inside a user message (consecutive
+///   tool results are merged into one user message)
+fn serializeAnthropicMessages(
+    buf: *std.ArrayListUnmanaged(u8),
+    allocator: std.mem.Allocator,
+    messages: []const ChatMessage,
+) !void {
+    var count: usize = 0;
+    var i: usize = 0;
+    while (i < messages.len) {
+        const msg = messages[i];
+        if (msg.role == .system) {
+            i += 1;
+            continue;
+        }
+        if (count > 0) try buf.append(allocator, ',');
+        count += 1;
+
+        if (msg.role == .tool) {
+            try buf.appendSlice(allocator, "{\"role\":\"user\",\"content\":[");
+            var first = true;
+            while (i < messages.len and messages[i].role == .tool) : (i += 1) {
+                if (!first) try buf.append(allocator, ',');
+                first = false;
+                try buf.appendSlice(allocator, "{\"type\":\"tool_result\",\"tool_use_id\":");
+                try root.appendJsonString(buf, allocator, messages[i].tool_call_id orelse messages[i].name orelse "");
+                try buf.appendSlice(allocator, ",\"content\":");
+                try root.appendJsonString(buf, allocator, messages[i].content);
+                try buf.append(allocator, '}');
+            }
+            try buf.appendSlice(allocator, "]}");
+            continue;
+        }
+
+        if (msg.role == .assistant) {
+            if (msg.tool_calls) |calls| {
+                if (calls.len > 0) {
+                    try buf.appendSlice(allocator, "{\"role\":\"assistant\",\"content\":[");
+                    var first = true;
+                    if (msg.content.len > 0) {
+                        try buf.appendSlice(allocator, "{\"type\":\"text\",\"text\":");
+                        try root.appendJsonString(buf, allocator, msg.content);
+                        try buf.append(allocator, '}');
+                        first = false;
+                    }
+                    for (calls) |call| {
+                        if (!first) try buf.append(allocator, ',');
+                        first = false;
+                        try buf.appendSlice(allocator, "{\"type\":\"tool_use\",\"id\":");
+                        try root.appendJsonString(buf, allocator, call.id);
+                        try buf.appendSlice(allocator, ",\"name\":");
+                        try root.appendJsonString(buf, allocator, call.name);
+                        try buf.appendSlice(allocator, ",\"input\":");
+                        const trimmed_args = std.mem.trim(u8, call.arguments, " \t\r\n");
+                        if (trimmed_args.len > 0 and trimmed_args[0] == '{') {
+                            try buf.appendSlice(allocator, trimmed_args);
+                        } else {
+                            try buf.appendSlice(allocator, "{}");
+                        }
+                        try buf.append(allocator, '}');
+                    }
+                    try buf.appendSlice(allocator, "]}");
+                    i += 1;
+                    continue;
+                }
+            }
+        }
+
+        const role_str: []const u8 = switch (msg.role) {
+            .user, .tool => "user",
+            .assistant => "assistant",
+            .system => unreachable,
+        };
+        try buf.appendSlice(allocator, "{\"role\":\"");
+        try buf.appendSlice(allocator, role_str);
+        try buf.appendSlice(allocator, "\",\"content\":");
+        try serializeAnthropicContent(buf, allocator, msg);
+        try buf.append(allocator, '}');
+        i += 1;
+    }
+}
+
 /// Build a full chat request JSON body from a ChatRequest (Anthropic messages format).
 /// System messages are extracted and placed in the top-level "system" field.
 /// User/assistant/tool messages go in the "messages" array.
@@ -487,23 +572,7 @@ fn buildChatRequestBody(
     }
 
     try buf.appendSlice(allocator, ",\"messages\":[");
-    var count: usize = 0;
-    for (request.messages) |msg| {
-        if (msg.role == .system) continue;
-        if (count > 0) try buf.append(allocator, ',');
-        count += 1;
-        // Anthropic only supports "user" and "assistant" roles in messages
-        const role_str: []const u8 = switch (msg.role) {
-            .user, .tool => "user",
-            .assistant => "assistant",
-            .system => unreachable,
-        };
-        try buf.appendSlice(allocator, "{\"role\":\"");
-        try buf.appendSlice(allocator, role_str);
-        try buf.appendSlice(allocator, "\",\"content\":");
-        try serializeAnthropicContent(&buf, allocator, msg);
-        try buf.append(allocator, '}');
-    }
+    try serializeAnthropicMessages(&buf, allocator, request.messages);
 
     try buf.append(allocator, ']');
 
@@ -552,22 +621,7 @@ fn buildStreamingChatRequestBody(
     }
 
     try buf.appendSlice(allocator, ",\"messages\":[");
-    var count: usize = 0;
-    for (request.messages) |msg| {
-        if (msg.role == .system) continue;
-        if (count > 0) try buf.append(allocator, ',');
-        count += 1;
-        const role_str: []const u8 = switch (msg.role) {
-            .user, .tool => "user",
-            .assistant => "assistant",
-            .system => unreachable,
-        };
-        try buf.appendSlice(allocator, "{\"role\":\"");
-        try buf.appendSlice(allocator, role_str);
-        try buf.appendSlice(allocator, "\",\"content\":");
-        try serializeAnthropicContent(&buf, allocator, msg);
-        try buf.append(allocator, '}');
-    }
+    try serializeAnthropicMessages(&buf, allocator, request.messages);
 
     try buf.append(allocator, ']');
 
@@ -1282,4 +1336,41 @@ test "buildStreamingChatRequestBody with content_parts serializes correctly" {
     try std.testing.expect(std.mem.indexOf(u8, body, "\"stream\":true") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"type\":\"image\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "AAAA") != null);
+}
+
+test "anthropic: tool_use/tool_result blocks" {
+    const allocator = std.testing.allocator;
+    const calls = [_]ToolCall{
+        .{ .id = "toolu_1", .name = "file_read", .arguments = "{\"path\":\"README.md\"}" },
+    };
+    const msgs = [_]ChatMessage{
+        ChatMessage.system("sys"),
+        ChatMessage.user("read it"),
+        ChatMessage.assistantWithToolCalls("checking", &calls),
+        .{ .role = .tool, .content = "line one", .tool_call_id = "toolu_1", .name = "file_read" },
+    };
+    const body = try buildChatRequestBody(allocator, .{ .messages = &msgs }, "claude-sonnet-4", 0.7);
+    defer allocator.free(body);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    defer parsed.deinit();
+    const arr = parsed.value.object.get("messages").?.array;
+    try std.testing.expectEqual(@as(usize, 3), arr.items.len);
+
+    const assistant = arr.items[1].object;
+    try std.testing.expectEqualStrings("assistant", assistant.get("role").?.string);
+    const blocks = assistant.get("content").?.array;
+    try std.testing.expectEqualStrings("text", blocks.items[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("checking", blocks.items[0].object.get("text").?.string);
+    try std.testing.expectEqualStrings("tool_use", blocks.items[1].object.get("type").?.string);
+    try std.testing.expectEqualStrings("toolu_1", blocks.items[1].object.get("id").?.string);
+    try std.testing.expectEqualStrings("file_read", blocks.items[1].object.get("name").?.string);
+    try std.testing.expectEqualStrings("README.md", blocks.items[1].object.get("input").?.object.get("path").?.string);
+
+    const tool_msg = arr.items[2].object;
+    try std.testing.expectEqualStrings("user", tool_msg.get("role").?.string);
+    const tool_blocks = tool_msg.get("content").?.array;
+    try std.testing.expectEqualStrings("tool_result", tool_blocks.items[0].object.get("type").?.string);
+    try std.testing.expectEqualStrings("toolu_1", tool_blocks.items[0].object.get("tool_use_id").?.string);
+    try std.testing.expectEqualStrings("line one", tool_blocks.items[0].object.get("content").?.string);
 }

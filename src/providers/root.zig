@@ -59,6 +59,7 @@ pub const convertToolsOpenAI = helpers.convertToolsOpenAI;
 pub const serializeMessageContent = helpers.serializeMessageContent;
 pub const serializeContentPart = helpers.serializeContentPart;
 pub const convertToolsAnthropic = helpers.convertToolsAnthropic;
+pub const appendToolCallsOpenAI = helpers.appendToolCallsOpenAI;
 pub const convertToolsResponses = helpers.convertToolsResponses;
 pub const curlPostTimed = helpers.curlPostTimed;
 pub const curlPostFormTimed = helpers.curlPostFormTimed;
@@ -163,9 +164,16 @@ pub const ChatMessage = struct {
     /// Optional multimodal content parts (images, etc.). When set, providers
     /// serialize these instead of the plain `content` field.
     content_parts: ?[]const ContentPart = null,
+    /// Native tool calls emitted by an assistant message (OpenAI `tool_calls`,
+    /// Anthropic `tool_use`, Gemini `functionCall`).
+    tool_calls: ?[]const ToolCall = null,
 
     pub fn system(content: []const u8) ChatMessage {
         return .{ .role = .system, .content = content };
+    }
+
+    pub fn assistantWithToolCalls(content: []const u8, tool_calls: []const ToolCall) ChatMessage {
+        return .{ .role = .assistant, .content = content, .tool_calls = tool_calls };
     }
 
     pub fn user(content: []const u8) ChatMessage {

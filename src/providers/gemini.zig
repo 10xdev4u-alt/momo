@@ -1153,39 +1153,70 @@ fn buildChatRequestBody(
         try buf.appendSlice(allocator, "{\"role\":\"");
         try buf.appendSlice(allocator, role_str);
         try buf.appendSlice(allocator, "\",\"parts\":[");
-        if (msg.content_parts) |parts| {
-            for (parts, 0..) |part, j| {
-                if (j > 0) try buf.append(allocator, ',');
-                switch (part) {
-                    .text => |text| {
-                        try buf.appendSlice(allocator, "{\"text\":");
-                        try root.appendJsonString(&buf, allocator, text);
-                        try buf.append(allocator, '}');
-                    },
-                    .image_base64 => |img| {
-                        try buf.appendSlice(allocator, "{\"inlineData\":{\"mimeType\":");
-                        try root.appendJsonString(&buf, allocator, img.media_type);
-                        try buf.appendSlice(allocator, ",\"data\":\"");
-                        try buf.appendSlice(allocator, img.data);
-                        try buf.appendSlice(allocator, "\"}}");
-                    },
-                    .image_url => |img| {
-                        // Gemini doesn't support direct URLs; include as escaped text reference
-                        try buf.appendSlice(allocator, "{\"text\":");
-                        var text_buf: std.ArrayListUnmanaged(u8) = .empty;
-                        defer text_buf.deinit(allocator);
-                        try text_buf.appendSlice(allocator, "[Image: ");
-                        try text_buf.appendSlice(allocator, img.url);
-                        try text_buf.appendSlice(allocator, "]");
-                        try root.appendJsonString(&buf, allocator, text_buf.items);
-                        try buf.append(allocator, '}');
-                    },
+        var part_count: usize = 0;
+        if (msg.role == .tool) {
+            try buf.appendSlice(allocator, "{\"functionResponse\":{\"name\":");
+            try root.appendJsonString(&buf, allocator, msg.name orelse msg.tool_call_id orelse "");
+            try buf.appendSlice(allocator, ",\"response\":{\"content\":");
+            try root.appendJsonString(&buf, allocator, msg.content);
+            try buf.appendSlice(allocator, "}}}");
+            part_count += 1;
+        } else {
+            const has_calls = msg.tool_calls != null and msg.tool_calls.?.len > 0;
+            if (!has_calls or msg.content.len > 0 or msg.content_parts != null) {
+                if (msg.content_parts) |parts| {
+                    for (parts) |part| {
+                        if (part_count > 0) try buf.append(allocator, ',');
+                        part_count += 1;
+                        switch (part) {
+                            .text => |text| {
+                                try buf.appendSlice(allocator, "{\"text\":");
+                                try root.appendJsonString(&buf, allocator, text);
+                                try buf.append(allocator, '}');
+                            },
+                            .image_base64 => |img| {
+                                try buf.appendSlice(allocator, "{\"inlineData\":{\"mimeType\":");
+                                try root.appendJsonString(&buf, allocator, img.media_type);
+                                try buf.appendSlice(allocator, ",\"data\":\"");
+                                try buf.appendSlice(allocator, img.data);
+                                try buf.appendSlice(allocator, "\"}}");
+                            },
+                            .image_url => |img| {
+                                try buf.appendSlice(allocator, "{\"text\":");
+                                var text_buf: std.ArrayListUnmanaged(u8) = .empty;
+                                defer text_buf.deinit(allocator);
+                                try text_buf.appendSlice(allocator, "[Image: ");
+                                try text_buf.appendSlice(allocator, img.url);
+                                try text_buf.appendSlice(allocator, "]");
+                                try root.appendJsonString(&buf, allocator, text_buf.items);
+                                try buf.append(allocator, '}');
+                            },
+                        }
+                    }
+                } else {
+                    if (part_count > 0) try buf.append(allocator, ',');
+                    try buf.appendSlice(allocator, "{\"text\":");
+                    try root.appendJsonString(&buf, allocator, msg.content);
+                    try buf.append(allocator, '}');
+                    part_count += 1;
                 }
             }
-        } else {
-            try buf.appendSlice(allocator, "{\"text\":");
-            try root.appendJsonString(&buf, allocator, msg.content);
-            try buf.append(allocator, '}');
+            if (msg.tool_calls) |calls| {
+                for (calls) |call| {
+                    if (part_count > 0) try buf.append(allocator, ',');
+                    part_count += 1;
+                    try buf.appendSlice(allocator, "{\"functionCall\":{\"name\":");
+                    try root.appendJsonString(&buf, allocator, call.name);
+                    try buf.appendSlice(allocator, ",\"arguments\":");
+                    const trimmed_args = std.mem.trim(u8, call.arguments, " \t\r\n");
+                    if (trimmed_args.len > 0 and trimmed_args[0] == '{') {
+                        try buf.appendSlice(allocator, trimmed_args);
+                    } else {
+                        try buf.appendSlice(allocator, "{}");
+                    }
+                    try buf.appendSlice(allocator, "}}");
+                }
+            }
         }
         try buf.appendSlice(allocator, "]}");
     }

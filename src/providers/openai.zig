@@ -386,6 +386,9 @@ pub const OpenAiProvider = struct {
                 try buf.appendSlice(allocator, ",\"tool_call_id\":");
                 try root.appendJsonString(&buf, allocator, tc_id);
             }
+            if (msg.tool_calls) |calls| {
+                if (calls.len > 0) try root.appendToolCallsOpenAI(&buf, allocator, calls);
+            }
             try buf.append(allocator, '}');
         }
 
@@ -431,6 +434,9 @@ pub const OpenAiProvider = struct {
             if (msg.tool_call_id) |tc_id| {
                 try buf.appendSlice(allocator, ",\"tool_call_id\":");
                 try root.appendJsonString(&buf, allocator, tc_id);
+            }
+            if (msg.tool_calls) |calls| {
+                if (calls.len > 0) try root.appendToolCallsOpenAI(&buf, allocator, calls);
             }
             try buf.append(allocator, '}');
         }
@@ -887,4 +893,43 @@ test "reasoning_effort medium omits temperature" {
     try std.testing.expect(std.mem.indexOf(u8, body, "\"reasoning_effort\":\"medium\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"temperature\":") == null);
     try std.testing.expect(std.mem.indexOf(u8, body, "\"max_completion_tokens\":50") != null);
+}
+
+test "openai: serializes assistant tool_calls and tool result messages" {
+    const allocator = std.testing.allocator;
+    const calls = [_]ToolCall{
+        .{ .id = "call_1", .name = "file_read", .arguments = "{\"path\":\"README.md\"}" },
+        .{ .id = "call_2", .name = "file_read", .arguments = "{\"path\":\"src/main.zig\"}" },
+    };
+    const msgs = [_]ChatMessage{
+        ChatMessage.system("sys"),
+        ChatMessage.user("read both"),
+        ChatMessage.assistantWithToolCalls("", &calls),
+        .{ .role = .tool, .content = "line one", .tool_call_id = "call_1", .name = "file_read" },
+        .{ .role = .tool, .content = "line two", .tool_call_id = "call_2", .name = "file_read" },
+    };
+    const body = try OpenAiProvider.buildChatRequestBody(allocator, .{ .messages = &msgs }, "gpt-4o", 0.7, null);
+    defer allocator.free(body);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    defer parsed.deinit();
+    const arr = parsed.value.object.get("messages").?.array;
+    try std.testing.expectEqual(@as(usize, 5), arr.items.len);
+
+    const assistant = arr.items[2].object;
+    try std.testing.expectEqualStrings("assistant", assistant.get("role").?.string);
+    const tcs = assistant.get("tool_calls").?.array;
+    try std.testing.expectEqual(@as(usize, 2), tcs.items.len);
+    try std.testing.expectEqualStrings("call_1", tcs.items[0].object.get("id").?.string);
+    try std.testing.expectEqualStrings("function", tcs.items[0].object.get("type").?.string);
+    const fn0 = tcs.items[0].object.get("function").?.object;
+    try std.testing.expectEqualStrings("file_read", fn0.get("name").?.string);
+    try std.testing.expectEqualStrings("{\"path\":\"README.md\"}", fn0.get("arguments").?.string);
+
+    const tool0 = arr.items[3].object;
+    try std.testing.expectEqualStrings("tool", tool0.get("role").?.string);
+    try std.testing.expectEqualStrings("call_1", tool0.get("tool_call_id").?.string);
+    try std.testing.expectEqualStrings("line one", tool0.get("content").?.string);
+    const tool1 = arr.items[4].object;
+    try std.testing.expectEqualStrings("call_2", tool1.get("tool_call_id").?.string);
 }
