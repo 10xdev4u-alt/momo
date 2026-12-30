@@ -1140,28 +1140,44 @@ fn buildChatRequestBody(
 
     try buf.appendSlice(allocator, "{\"contents\":[");
     var count: usize = 0;
-    for (request.messages) |msg| {
-        if (msg.role == .system) continue;
+    var msg_index: usize = 0;
+    while (msg_index < request.messages.len) {
+        const msg = request.messages[msg_index];
+        if (msg.role == .system) {
+            msg_index += 1;
+            continue;
+        }
         if (count > 0) try buf.append(allocator, ',');
         count += 1;
+        if (msg.role == .tool) {
+            // Gemini/Vertex require every functionResponse for one model turn in a
+            // single user Content, so consecutive tool messages merge into one.
+            try buf.appendSlice(allocator, "{\"role\":\"user\",\"parts\":[");
+            var tool_part_count: usize = 0;
+            while (msg_index < request.messages.len and request.messages[msg_index].role == .tool) : (msg_index += 1) {
+                const tool_msg = request.messages[msg_index];
+                if (tool_part_count > 0) try buf.append(allocator, ',');
+                tool_part_count += 1;
+                try buf.appendSlice(allocator, "{\"functionResponse\":{\"name\":");
+                try root.appendJsonString(&buf, allocator, tool_msg.name orelse tool_msg.tool_call_id orelse "");
+                try buf.appendSlice(allocator, ",\"response\":{\"content\":");
+                try root.appendJsonString(&buf, allocator, tool_msg.content);
+                try buf.appendSlice(allocator, "}}}");
+            }
+            try buf.appendSlice(allocator, "]}");
+            continue;
+        }
         // Gemini uses "user" and "model" (not "assistant")
         const role_str: []const u8 = switch (msg.role) {
-            .user, .tool => "user",
+            .user => "user",
             .assistant => "model",
-            .system => unreachable,
+            .system, .tool => unreachable,
         };
         try buf.appendSlice(allocator, "{\"role\":\"");
         try buf.appendSlice(allocator, role_str);
         try buf.appendSlice(allocator, "\",\"parts\":[");
         var part_count: usize = 0;
-        if (msg.role == .tool) {
-            try buf.appendSlice(allocator, "{\"functionResponse\":{\"name\":");
-            try root.appendJsonString(&buf, allocator, msg.name orelse msg.tool_call_id orelse "");
-            try buf.appendSlice(allocator, ",\"response\":{\"content\":");
-            try root.appendJsonString(&buf, allocator, msg.content);
-            try buf.appendSlice(allocator, "}}}");
-            part_count += 1;
-        } else {
+        {
             const has_calls = msg.tool_calls != null and msg.tool_calls.?.len > 0;
             if (!has_calls or msg.content.len > 0 or msg.content_parts != null) {
                 if (msg.content_parts) |parts| {
@@ -1226,6 +1242,7 @@ fn buildChatRequestBody(
             }
         }
         try buf.appendSlice(allocator, "]}");
+        msg_index += 1;
     }
     try buf.append(allocator, ']');
 

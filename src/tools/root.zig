@@ -199,7 +199,7 @@ pub const Tool = struct {
         description: *const fn (ptr: *anyopaque) []const u8,
         parameters_json: *const fn (ptr: *anyopaque) []const u8,
         deinit: ?*const fn (ptr: *anyopaque, allocator: std.mem.Allocator) void = null,
-        /// Optional scheduling hint. Default: parallel.
+        /// Optional scheduling hint. Default when unset: sequential.
         execution_mode: ?*const fn (ptr: *anyopaque) ExecutionMode = null,
     };
 

@@ -30,6 +30,7 @@ pub const helpers = @import("helpers.zig");
 // Re-exports from scrub.zig
 pub const scrubSecretPatterns = scrub.scrubSecretPatterns;
 pub const scrubToolOutput = scrub.scrubToolOutput;
+pub const scrubToolOutputNoTruncate = scrub.scrubToolOutputNoTruncate;
 pub const sanitizeApiError = scrub.sanitizeApiError;
 pub const setApiErrorLimitOverride = scrub.setApiErrorLimitOverride;
 pub const clearLastApiErrorDetail = api_error_details.clear;

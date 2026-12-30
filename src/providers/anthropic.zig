@@ -175,6 +175,10 @@ pub const AnthropicProvider = struct {
 
         var reasoning_blocks: std.ArrayListUnmanaged(root.ReasoningBlock) = .empty;
         defer reasoning_blocks.deinit(allocator);
+        errdefer for (reasoning_blocks.items) |block| {
+            allocator.free(block.thinking);
+            allocator.free(block.signature);
+        };
 
         var tool_calls_list: std.ArrayListUnmanaged(ToolCall) = .empty;
 
@@ -193,10 +197,19 @@ pub const AnthropicProvider = struct {
                             }
                             try thinking_parts.appendSlice(allocator, thinking_text);
                             if (signature.len > 0) {
-                                try reasoning_blocks.append(allocator, .{
-                                    .thinking = try allocator.dupe(u8, thinking_text),
-                                    .signature = try allocator.dupe(u8, signature),
-                                });
+                                const thinking_copy = try allocator.dupe(u8, thinking_text);
+                                const signature_copy = allocator.dupe(u8, signature) catch |err| {
+                                    allocator.free(thinking_copy);
+                                    return err;
+                                };
+                                reasoning_blocks.append(allocator, .{
+                                    .thinking = thinking_copy,
+                                    .signature = signature_copy,
+                                }) catch |err| {
+                                    allocator.free(thinking_copy);
+                                    allocator.free(signature_copy);
+                                    return err;
+                                };
                             }
                         }
                     } else if (std.mem.eql(u8, kind, "text")) {

@@ -776,9 +776,52 @@ fn jsonValuesEqual(a: std.json.Value, b: std.json.Value) bool {
     };
 }
 
-fn validateValueInner(schema: std.json.Value, value: std.json.Value, path: []const u8, err: *ArgsErr) bool {
-    if (schema != .object) return true;
-    const obj = schema.object;
+fn jsonNumberValue(v: std.json.Value) ?f64 {
+    return switch (v) {
+        .integer => |n| @floatFromInt(n),
+        .float => |f| f,
+        else => null,
+    };
+}
+
+fn jsonCountValue(v: std.json.Value) ?usize {
+    return switch (v) {
+        .integer => |n| if (n >= 0) @intCast(n) else 0,
+        else => null,
+    };
+}
+
+/// Follow local `#/...` JSON pointer references so branches that differ only
+/// by `$ref` still carry their real constraints.
+fn resolveSchemaRef(root: std.json.ObjectMap, schema: std.json.Value) std.json.Value {
+    var current = schema;
+    var depth: usize = 0;
+    while (depth < 8 and current == .object) : (depth += 1) {
+        const ref_val = current.object.get("$ref") orelse return current;
+        if (ref_val != .string or !std.mem.startsWith(u8, ref_val.string, "#/")) return current;
+        var node: std.json.Value = .{ .object = root };
+        var it = std.mem.splitScalar(u8, ref_val.string[2..], '/');
+        var found = true;
+        while (it.next()) |seg| {
+            if (node != .object) {
+                found = false;
+                break;
+            }
+            node = node.object.get(seg) orelse {
+                found = false;
+                break;
+            };
+        }
+        if (!found) return current;
+        current = node;
+    }
+    return current;
+}
+
+fn validateValueInner(root: std.json.ObjectMap, schema: std.json.Value, value: std.json.Value, path: []const u8, err: *ArgsErr) bool {
+    const resolved = resolveSchemaRef(root, schema);
+    if (resolved != .object) return true;
+    const obj = resolved.object;
 
     if (obj.get("type")) |tv| {
         switch (tv) {
@@ -802,6 +845,80 @@ fn validateValueInner(schema: std.json.Value, value: std.json.Value, path: []con
                 }
             },
             else => {},
+        }
+    }
+
+    if (value == .integer or value == .float) {
+        const num: f64 = if (value == .integer) @floatFromInt(value.integer) else value.float;
+        if (obj.get("minimum")) |m| {
+            if (jsonNumberValue(m)) |b| {
+                if (num < b) {
+                    err.set("value at {s} is below the minimum", .{path});
+                    return false;
+                }
+            }
+        }
+        if (obj.get("maximum")) |m| {
+            if (jsonNumberValue(m)) |b| {
+                if (num > b) {
+                    err.set("value at {s} is above the maximum", .{path});
+                    return false;
+                }
+            }
+        }
+        if (obj.get("exclusiveMinimum")) |m| {
+            if (jsonNumberValue(m)) |b| {
+                if (num <= b) {
+                    err.set("value at {s} must be greater than the exclusive minimum", .{path});
+                    return false;
+                }
+            }
+        }
+        if (obj.get("exclusiveMaximum")) |m| {
+            if (jsonNumberValue(m)) |b| {
+                if (num >= b) {
+                    err.set("value at {s} must be less than the exclusive maximum", .{path});
+                    return false;
+                }
+            }
+        }
+    }
+
+    if (value == .string) {
+        if (obj.get("minLength")) |m| {
+            if (jsonCountValue(m)) |min_len| {
+                if (value.string.len < min_len) {
+                    err.set("value at {s} is shorter than minLength", .{path});
+                    return false;
+                }
+            }
+        }
+        if (obj.get("maxLength")) |m| {
+            if (jsonCountValue(m)) |max_len| {
+                if (value.string.len > max_len) {
+                    err.set("value at {s} is longer than maxLength", .{path});
+                    return false;
+                }
+            }
+        }
+    }
+
+    if (value == .array) {
+        if (obj.get("minItems")) |m| {
+            if (jsonCountValue(m)) |min_items| {
+                if (value.array.items.len < min_items) {
+                    err.set("value at {s} has fewer than minItems entries", .{path});
+                    return false;
+                }
+            }
+        }
+        if (obj.get("maxItems")) |m| {
+            if (jsonCountValue(m)) |max_items| {
+                if (value.array.items.len > max_items) {
+                    err.set("value at {s} has more than maxItems entries", .{path});
+                    return false;
+                }
+            }
         }
     }
 
@@ -830,12 +947,12 @@ fn validateValueInner(schema: std.json.Value, value: std.json.Value, path: []con
 
     if (obj.get("oneOf")) |ov| {
         if (ov == .array) {
-            return validateUnion(obj, ov.array.items, value, path, err, true);
+            return validateUnion(root, obj, ov.array.items, value, path, err, true);
         }
     }
     if (obj.get("anyOf")) |av| {
         if (av == .array) {
-            return validateUnion(obj, av.array.items, value, path, err, false);
+            return validateUnion(root, obj, av.array.items, value, path, err, false);
         }
     }
 
@@ -857,14 +974,14 @@ fn validateValueInner(schema: std.json.Value, value: std.json.Value, path: []con
                     var it = map.iterator();
                     while (it.next()) |entry| {
                         if (pv.object.get(entry.key_ptr.*)) |prop_schema| {
-                            if (!validateValueInner(prop_schema, entry.value_ptr.*, entry.key_ptr.*, err)) return false;
+                            if (!validateValueInner(root, prop_schema, entry.value_ptr.*, entry.key_ptr.*, err)) return false;
                         } else if (obj.get("additionalProperties")) |ap| {
                             switch (ap) {
                                 .bool => |b| if (!b) {
                                     err.set("unknown argument \"{s}\"", .{entry.key_ptr.*});
                                     return false;
                                 },
-                                .object => if (!validateValueInner(ap, entry.value_ptr.*, entry.key_ptr.*, err)) return false,
+                                .object => if (!validateValueInner(root, ap, entry.value_ptr.*, entry.key_ptr.*, err)) return false,
                                 else => {},
                             }
                         }
@@ -877,7 +994,7 @@ fn validateValueInner(schema: std.json.Value, value: std.json.Value, path: []con
                 for (arr.items, 0..) |item, i| {
                     var ibuf: [96]u8 = undefined;
                     const ipath = std.fmt.bufPrint(&ibuf, "{s}[{d}]", .{ path, i }) catch path;
-                    if (!validateValueInner(items, item, ipath, err)) return false;
+                    if (!validateValueInner(root, items, item, ipath, err)) return false;
                 }
             }
         },
@@ -887,6 +1004,7 @@ fn validateValueInner(schema: std.json.Value, value: std.json.Value, path: []con
 }
 
 fn validateUnion(
+    root: std.json.ObjectMap,
     obj: std.json.ObjectMap,
     options: []const std.json.Value,
     value: std.json.Value,
@@ -900,7 +1018,7 @@ fn validateUnion(
     var scratch = ArgsErr{ .allocator = err.allocator };
     defer scratch.buf.deinit(err.allocator);
     for (options) |opt| {
-        if (validateValueInner(opt, value, path, &scratch)) matches += 1;
+        if (validateValueInner(root, opt, value, path, &scratch)) matches += 1;
     }
     if (matches == 0 or (exactly_one and matches != 1)) {
         err.set("value at {s} does not match the expected schema", .{path});
@@ -926,7 +1044,7 @@ pub fn validateArguments(
     if (parsed.value != .object) return null;
 
     var err = ArgsErr{ .allocator = allocator };
-    if (validateValueInner(parsed.value, args, "$", &err)) {
+    if (validateValueInner(parsed.value.object, parsed.value, args, "$", &err)) {
         err.buf.deinit(allocator);
         return null;
     }
@@ -972,6 +1090,50 @@ test "tools: invalid_arguments handles oneOf with const branches" {
     var parsed_bad = try std.json.parseFromSlice(std.json.Value, allocator, "{\"mode\":\"delete\"}", .{});
     defer parsed_bad.deinit();
     const msg = (try validateArguments(allocator, schema_json, parsed_bad.value)).?;
+    defer allocator.free(msg);
+    try std.testing.expect(std.mem.startsWith(u8, msg, "invalid_arguments:"));
+}
+
+test "tools: invalid_arguments oneOf honours numeric bounds" {
+    const allocator = std.testing.allocator;
+    const schema_json =
+        \\{"type":"object","properties":{"n":{"oneOf":[{"type":"integer","minimum":1},{"type":"integer","maximum":0}]}}}
+    ;
+    var ok = try std.json.parseFromSlice(std.json.Value, allocator, "{\"n\":1}", .{});
+    defer ok.deinit();
+    try std.testing.expect((try validateArguments(allocator, schema_json, ok.value)) == null);
+
+    var ok_zero = try std.json.parseFromSlice(std.json.Value, allocator, "{\"n\":0}", .{});
+    defer ok_zero.deinit();
+    try std.testing.expect((try validateArguments(allocator, schema_json, ok_zero.value)) == null);
+
+    var bad_max_bound = try std.json.parseFromSlice(std.json.Value, allocator, "{\"n\":2}", .{});
+    defer bad_max_bound.deinit();
+    try std.testing.expect((try validateArguments(allocator, schema_json, bad_max_bound.value)) == null);
+
+    var bad = try std.json.parseFromSlice(std.json.Value, allocator, "{\"n\":\"x\"}", .{});
+    defer bad.deinit();
+    const msg = (try validateArguments(allocator, schema_json, bad.value)).?;
+    defer allocator.free(msg);
+    try std.testing.expect(std.mem.startsWith(u8, msg, "invalid_arguments:"));
+}
+
+test "tools: invalid_arguments oneOf resolves local $ref branches" {
+    const allocator = std.testing.allocator;
+    const schema_json =
+        \\{"type":"object","properties":{"v":{"oneOf":[{"$ref":"#/$defs/itemA"},{"$ref":"#/$defs/itemB"}]}},"$defs":{"itemA":{"type":"string","maxLength":3},"itemB":{"type":"string","minLength":4}}}
+    ;
+    var ok_a = try std.json.parseFromSlice(std.json.Value, allocator, "{\"v\":\"abc\"}", .{});
+    defer ok_a.deinit();
+    try std.testing.expect((try validateArguments(allocator, schema_json, ok_a.value)) == null);
+
+    var ok_b = try std.json.parseFromSlice(std.json.Value, allocator, "{\"v\":\"abcdef\"}", .{});
+    defer ok_b.deinit();
+    try std.testing.expect((try validateArguments(allocator, schema_json, ok_b.value)) == null);
+
+    var bad = try std.json.parseFromSlice(std.json.Value, allocator, "{\"v\":123}", .{});
+    defer bad.deinit();
+    const msg = (try validateArguments(allocator, schema_json, bad.value)).?;
     defer allocator.free(msg);
     try std.testing.expect(std.mem.startsWith(u8, msg, "invalid_arguments:"));
 }

@@ -321,9 +321,9 @@ pub fn parseOpenAiToolCallDeltas(allocator: std.mem.Allocator, json_str: []const
     return try out.toOwnedSlice(allocator);
 }
 
-/// Parse an OpenAI SSE line for tool-call deltas and apply them to the assembler.
-/// Returns true when the line carried tool-call deltas (caller should not text-parse it).
-fn openAiChunkHasFinishReason(data: []const u8) bool {
+/// True when the chunk ends the tool-call turn (`finish_reason == "tool_calls"`).
+/// Other reasons (e.g. `length`) mean the call was cut off and must stay incomplete.
+fn openAiChunkFinishesToolCalls(data: []const u8) bool {
     const parsed = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, data, .{}) catch return false;
     defer parsed.deinit();
     if (parsed.value != .object) return false;
@@ -332,33 +332,33 @@ fn openAiChunkHasFinishReason(data: []const u8) bool {
     const first = choices.array.items[0];
     if (first != .object) return false;
     const reason = first.object.get("finish_reason") orelse return false;
-    return reason == .string and reason.string.len > 0;
+    return reason == .string and std.mem.eql(u8, reason.string, "tool_calls");
 }
 
+/// Parse an OpenAI SSE line for tool-call deltas and apply them to the assembler.
+/// Returns true when the line carried tool-call deltas (caller should not text-parse it).
 fn applyOpenAiToolCallLine(allocator: std.mem.Allocator, assembler: *ToolCallAssembler, line: []const u8) !bool {
     const trimmed = std_compat.mem.trimRight(u8, line, "\r");
     if (!std.mem.startsWith(u8, trimmed, "data:")) return false;
     const data = if (trimmed.len > 5 and trimmed[5] == ' ') trimmed[6..] else trimmed[5..];
     if (data.len == 0 or std.mem.eql(u8, data, "[DONE]")) return false;
-    if (std.mem.indexOf(u8, data, "tool_calls") == null) {
-        if (std.mem.indexOf(u8, data, "finish_reason") != null and openAiChunkHasFinishReason(data)) {
-            assembler.markAllComplete();
-        }
-        return false;
+    var had_deltas = false;
+    if (std.mem.indexOf(u8, data, "tool_calls") != null) {
+        if (parseOpenAiToolCallDeltas(allocator, data)) |deltas| {
+            defer {
+                for (deltas) |*d| d.deinit(allocator);
+                allocator.free(deltas);
+            }
+            for (deltas) |d| {
+                try assembler.addOpenAiDelta(allocator, d.index, d.id, d.name, d.arguments);
+            }
+            had_deltas = deltas.len > 0;
+        } else |_| {}
     }
-    const deltas = parseOpenAiToolCallDeltas(allocator, data) catch return false;
-    defer {
-        for (deltas) |*d| d.deinit(allocator);
-        allocator.free(deltas);
-    }
-    if (deltas.len == 0) return false;
-    for (deltas) |d| {
-        try assembler.addOpenAiDelta(allocator, d.index, d.id, d.name, d.arguments);
-    }
-    if (std.mem.indexOf(u8, data, "finish_reason") != null and openAiChunkHasFinishReason(data)) {
+    if (openAiChunkFinishesToolCalls(data)) {
         assembler.markAllComplete();
     }
-    return true;
+    return had_deltas;
 }
 
 /// Parse an Anthropic SSE data line for tool-use events and apply them.
@@ -907,7 +907,7 @@ pub fn curlStream(
     // Signal stream completion only after curl exits successfully.
     try closeReasoningBlock(allocator, &accumulated, &in_reasoning, callback, ctx);
     callback(ctx, root.StreamChunk.finalChunk());
-    return finalizeStreamResult(allocator, accumulated.items, stream_usage, try tool_assembler.finish(allocator));
+    return finalizeStreamResult(allocator, accumulated.items, stream_usage, try tool_assembler.finishComplete(allocator));
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -1198,7 +1198,7 @@ pub fn curlStreamAnthropic(
 
     try validateAnthropicStreamOutcome(accumulated.items.len, saw_done);
     callback(ctx, root.StreamChunk.finalChunk());
-    return finalizeStreamResult(allocator, accumulated.items, anthropic_usage, try tool_assembler.finish(allocator));
+    return finalizeStreamResult(allocator, accumulated.items, anthropic_usage, try tool_assembler.finishComplete(allocator));
 }
 
 fn validateAnthropicStreamOutcome(accumulated_len: usize, saw_done: bool) !void {
@@ -1636,6 +1636,55 @@ test "sse: recovery excludes unfinished tool calls" {
     }
     try std.testing.expectEqual(@as(usize, 1), complete.len);
     try std.testing.expectEqualStrings("{\"path\":\"a.png\"}", complete[0].arguments);
+}
+
+test "sse: finish_reason chunk completes calls without deltas" {
+    const allocator = std.testing.allocator;
+    var assembler = ToolCallAssembler{};
+    defer assembler.deinit(allocator);
+
+    _ = try applyOpenAiToolCallLine(
+        allocator,
+        &assembler,
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_y\",\"function\":{\"name\":\"file_read\",\"arguments\":\"{\\\"path\\\":\\\"b.txt\\\"}\"}}]}}]}",
+    );
+    // Final chunk carries only the finish reason: completion must still be recorded.
+    _ = try applyOpenAiToolCallLine(
+        allocator,
+        &assembler,
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}",
+    );
+    const calls = try assembler.finishComplete(allocator);
+    defer {
+        for (calls) |tc| {
+            allocator.free(tc.id);
+            allocator.free(tc.name);
+            allocator.free(tc.arguments);
+        }
+        allocator.free(calls);
+    }
+    try std.testing.expectEqual(@as(usize, 1), calls.len);
+    try std.testing.expectEqualStrings("{\"path\":\"b.txt\"}", calls[0].arguments);
+}
+
+test "sse: length finish reason leaves calls incomplete" {
+    const allocator = std.testing.allocator;
+    var assembler = ToolCallAssembler{};
+    defer assembler.deinit(allocator);
+
+    _ = try applyOpenAiToolCallLine(
+        allocator,
+        &assembler,
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_z\",\"function\":{\"name\":\"file_read\",\"arguments\":\"{\\\"pa\"}}]}}]}",
+    );
+    _ = try applyOpenAiToolCallLine(
+        allocator,
+        &assembler,
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}",
+    );
+    const calls = try assembler.finishComplete(allocator);
+    defer allocator.free(calls);
+    try std.testing.expectEqual(@as(usize, 0), calls.len);
 }
 
 test "sse: assembles anthropic input_json_delta" {

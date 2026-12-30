@@ -30,6 +30,7 @@ const Observer = observability.Observer;
 const ObserverEvent = observability.ObserverEvent;
 const SecurityPolicy = @import("../security/policy.zig").SecurityPolicy;
 const util = @import("../util.zig");
+const json_util = @import("../json_util.zig");
 const verbose_mod = @import("../verbose.zig");
 const cost_mod = @import("../cost.zig");
 
@@ -71,6 +72,70 @@ fn isValidJsonObjectText(text: []const u8) bool {
     return parsed.value == .object;
 }
 
+fn appendRedactedJsonValue(
+    arena: std.mem.Allocator,
+    buf: *std.ArrayListUnmanaged(u8),
+    redactor: *redaction.Redactor,
+    value: std.json.Value,
+) !void {
+    switch (value) {
+        .null => try buf.appendSlice(arena, "null"),
+        .bool => |b| try buf.appendSlice(arena, if (b) "true" else "false"),
+        .integer => |n| {
+            var tmp: [48]u8 = undefined;
+            const text = try std.fmt.bufPrint(&tmp, "{d}", .{n});
+            const redacted = try redactor.redact(arena, text);
+            if (std.mem.eql(u8, redacted, text)) try buf.appendSlice(arena, text) else try json_util.appendJsonString(buf, arena, redacted);
+        },
+        .float => |f| {
+            var tmp: [64]u8 = undefined;
+            const text = try std.fmt.bufPrint(&tmp, "{d}", .{f});
+            const redacted = try redactor.redact(arena, text);
+            if (std.mem.eql(u8, redacted, text)) try buf.appendSlice(arena, text) else try json_util.appendJsonString(buf, arena, redacted);
+        },
+        .number_string => |s| {
+            const redacted = try redactor.redact(arena, s);
+            if (std.mem.eql(u8, redacted, s)) try buf.appendSlice(arena, s) else try json_util.appendJsonString(buf, arena, redacted);
+        },
+        .string => |s| {
+            const redacted = try redactor.redact(arena, s);
+            try json_util.appendJsonString(buf, arena, redacted);
+        },
+        .array => |arr| {
+            try buf.append(arena, '[');
+            for (arr.items, 0..) |item, i| {
+                if (i > 0) try buf.append(arena, ',');
+                try appendRedactedJsonValue(arena, buf, redactor, item);
+            }
+            try buf.append(arena, ']');
+        },
+        .object => |obj| {
+            try buf.append(arena, '{');
+            var it = obj.iterator();
+            var i: usize = 0;
+            while (it.next()) |entry| : (i += 1) {
+                if (i > 0) try buf.append(arena, ',');
+                const key = try redactor.redact(arena, entry.key_ptr.*);
+                try json_util.appendJsonString(buf, arena, key);
+                try buf.append(arena, ':');
+                try appendRedactedJsonValue(arena, buf, redactor, entry.value_ptr.*);
+            }
+            try buf.append(arena, '}');
+        },
+    }
+}
+
+/// Redact PII in tool-call arguments value by value and re-serialize, so a
+/// redacted number becomes a JSON string instead of corrupting the JSON text.
+fn redactToolArgumentsJson(arena: std.mem.Allocator, redactor: *redaction.Redactor, raw_args: []const u8) ![]const u8 {
+    if (!isValidJsonObjectText(raw_args)) return redactor.redact(arena, raw_args);
+    const parsed = std.json.parseFromSlice(std.json.Value, arena, raw_args, .{}) catch return redactor.redact(arena, raw_args);
+    defer parsed.deinit();
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    try appendRedactedJsonValue(arena, &buf, redactor, parsed.value);
+    return buf.toOwnedSlice(arena);
+}
+
 /// Copy parsed tool calls into owned `providers.ToolCall` items for history.
 /// Invalid JSON arguments are normalized to `{}` so the next request body
 /// stays valid; argument values are redacted when a redactor is configured.
@@ -96,7 +161,7 @@ fn dupeParsedToolCallsForHistory(
         else
             try std.fmt.allocPrint(allocator, "call_{d}", .{i});
         const raw_args = if (isValidJsonObjectText(call.arguments_json)) call.arguments_json else "{}";
-        const redacted_args = if (redactor) |r| try r.redact(allocator, raw_args) else try allocator.dupe(u8, raw_args);
+        const redacted_args = if (redactor) |r| try redactToolArgumentsJson(allocator, r, raw_args) else try allocator.dupe(u8, raw_args);
         out[i] = .{
             .id = id,
             .name = try allocator.dupe(u8, call.name),
@@ -2947,32 +3012,42 @@ pub const Agent = struct {
                 if (self.isInterruptRequested()) {
                     const partial = try arena.alloc(ToolExecutionResult, parsed_calls.len);
                     for (parsed_calls, 0..) |call, idx| {
-                        partial[idx] = if (skip[idx])
-                            ToolExecutionResult{ .name = call.name, .output = "", .success = false, .tool_call_id = call.tool_call_id }
-                        else
-                            ctxs[idx].result;
+                        if (!skip[idx]) {
+                            partial[idx] = ctxs[idx].result;
+                            continue;
+                        }
+                        if (cachedToolCallResultInTurn(&seen_tool_call_results, call)) |cached_result| {
+                            partial[idx] = .{ .name = call.name, .output = cached_result.output, .success = cached_result.success, .tool_call_id = call.tool_call_id };
+                            continue;
+                        }
+                        if (first_occurrence[idx] != idx and !skip[first_occurrence[idx]]) {
+                            const first = ctxs[first_occurrence[idx]].result;
+                            partial[idx] = .{ .name = call.name, .output = first.output, .success = first.success, .tool_call_id = call.tool_call_id };
+                            continue;
+                        }
+                        partial[idx] = .{ .name = call.name, .output = "", .success = false, .tool_call_id = call.tool_call_id };
                     }
-                    try self.appendNativeInterruptResults(parsed_calls, partial);
+                    try self.appendNativeInterruptResults(arena, parsed_calls, partial);
                     self.freeResponseFields(&response);
                     return self.interruptedReply();
                 }
                 for (parsed_calls, 0..) |call, idx| {
                     const result: ToolExecutionResult = blk: {
-                        if (skip[idx] and first_occurrence[idx] != idx) {
-                            const first = ctxs[first_occurrence[idx]].result;
-                            break :blk ToolExecutionResult{
-                                .name = call.name,
-                                .output = first.output,
-                                .success = first.success,
-                                .tool_call_id = call.tool_call_id,
-                            };
-                        }
                         if (skip[idx]) {
                             if (cachedToolCallResultInTurn(&seen_tool_call_results, call)) |cached_result| {
                                 break :blk ToolExecutionResult{
                                     .name = call.name,
                                     .output = cached_result.output,
                                     .success = cached_result.success,
+                                    .tool_call_id = call.tool_call_id,
+                                };
+                            }
+                            if (first_occurrence[idx] != idx and !skip[first_occurrence[idx]]) {
+                                const first = ctxs[first_occurrence[idx]].result;
+                                break :blk ToolExecutionResult{
+                                    .name = call.name,
+                                    .output = first.output,
+                                    .success = first.success,
                                     .tool_call_id = call.tool_call_id,
                                 };
                             }
@@ -2999,7 +3074,7 @@ pub const Agent = struct {
             } else {
             for (parsed_calls, 0..) |call, idx| {
                 if (self.isInterruptRequested()) {
-                    try self.appendNativeInterruptResults(parsed_calls, results_buf.items);
+                    if (native_path) try self.appendNativeInterruptResults(arena, parsed_calls, results_buf.items);
                     self.freeResponseFields(&response);
                     return self.interruptedReply();
                 }
@@ -3085,8 +3160,8 @@ pub const Agent = struct {
                         effective_result.output = try std.fmt.allocPrint(arena, "error: {s}", .{res.output});
                     }
                     // Sanitize the full output BEFORE truncation so the spill file
-                    // never persists unredacted secrets or PII.
-                    const scrubbed_full = try providers.scrubToolOutput(arena, effective_result.output);
+                    // never persists unredacted secrets or PII (and loses nothing).
+                    const scrubbed_full = try providers.scrubToolOutputNoTruncate(arena, effective_result.output);
                     const redacted_full = if (self.redactor) |r| try r.redact(arena, scrubbed_full) else scrubbed_full;
                     effective_result.output = redacted_full;
                     const budgeted = try self.applyToolResultBudget(arena, effective_result, idx);
@@ -3292,16 +3367,11 @@ pub const Agent = struct {
         return false;
     }
 
+    /// Replay identity of a tool call: name plus arguments. Call IDs are history
+    /// identifiers only (synthetic ones change every round), so they must not
+    /// decide whether a repeated call reuses a cached result.
     fn toolCallDedupFingerprint(call: ParsedToolCall) u64 {
         var hasher = std.hash.Wyhash.init(0);
-        if (call.tool_call_id) |tool_call_id| {
-            if (tool_call_id.len > 0) {
-                hasher.update("id:");
-                hasher.update(tool_call_id);
-                return hasher.final();
-            }
-        }
-
         hasher.update("sig:");
         hasher.update(call.name);
         hasher.update("\n");
@@ -3450,15 +3520,29 @@ pub const Agent = struct {
     }
 
     /// Append one role=tool result per native call before an interrupt reply so
-    /// the next request never carries unanswered `tool_calls`.
-    fn appendNativeInterruptResults(self: *Agent, parsed_calls: []const ParsedToolCall, completed: []const ToolExecutionResult) !void {
+    /// the next request never carries unanswered `tool_calls`. Completed outputs
+    /// go through the same scrub/redact/budget path as normal native results.
+    fn appendNativeInterruptResults(
+        self: *Agent,
+        arena: std.mem.Allocator,
+        parsed_calls: []const ParsedToolCall,
+        completed: []const ToolExecutionResult,
+    ) !void {
         for (parsed_calls, 0..) |call, idx| {
             const output = if (idx < completed.len and completed[idx].output.len > 0)
                 completed[idx].output
             else
                 "Interrupted by /stop";
+            const scrubbed = try providers.scrubToolOutputNoTruncate(arena, output);
+            const redacted = if (self.redactor) |r| try r.redact(arena, scrubbed) else scrubbed;
+            const budgeted = try self.applyToolResultBudget(arena, .{
+                .name = call.name,
+                .output = redacted,
+                .success = true,
+                .tool_call_id = call.tool_call_id,
+            }, idx);
             const call_id = call.tool_call_id orelse "";
-            const owned_output = try self.allocator.dupe(u8, output);
+            const owned_output = try self.allocator.dupe(u8, budgeted);
             errdefer self.allocator.free(owned_output);
             const owned_id = try self.allocator.dupe(u8, call_id);
             errdefer self.allocator.free(owned_id);
@@ -4136,7 +4220,7 @@ pub const Agent = struct {
                     const redacted_calls = try arena.alloc(providers.ToolCall, calls.len);
                     for (calls, 0..) |tc, j| {
                         redacted_calls[j] = tc;
-                        redacted_calls[j].arguments = try redactor.redact(arena, tc.arguments);
+                        redacted_calls[j].arguments = try redactToolArgumentsJson(arena, redactor, tc.arguments);
                     }
                     out[i].tool_calls = redacted_calls;
                 }
@@ -8870,18 +8954,26 @@ test "should_skip_tools_memory_store_duplicate skips only tools-related memory_s
     try std.testing.expect(!Agent.should_skip_tools_memory_store_duplicate(allocator, false, calls[1]));
 }
 
-test "toolCallDedupFingerprint prefers tool_call_id over arguments" {
+test "toolCallDedupFingerprint uses name and arguments, not call ids" {
     const call_a = ParsedToolCall{
         .name = "shell",
         .arguments_json = "{\"command\":\"pwd\"}",
         .tool_call_id = "call_abc",
     };
-    const call_b = ParsedToolCall{
+    const call_same_args_other_id = ParsedToolCall{
+        .name = "shell",
+        .arguments_json = "{\"command\":\"pwd\"}",
+        .tool_call_id = "call_xyz",
+    };
+    const call_same_id_other_args = ParsedToolCall{
         .name = "shell",
         .arguments_json = "{\"command\":\"ls\"}",
         .tool_call_id = "call_abc",
     };
-    try std.testing.expectEqual(Agent.toolCallDedupFingerprint(call_a), Agent.toolCallDedupFingerprint(call_b));
+    // Same name+args replay the cached result even when the id differs.
+    try std.testing.expectEqual(Agent.toolCallDedupFingerprint(call_a), Agent.toolCallDedupFingerprint(call_same_args_other_id));
+    // A different invocation is never deduplicated by a shared id.
+    try std.testing.expect(Agent.toolCallDedupFingerprint(call_a) != Agent.toolCallDedupFingerprint(call_same_id_other_args));
 }
 
 test "rememberToolCallResultInTurn reuses repeated calls in same batch" {
@@ -8932,7 +9024,7 @@ test "rememberToolCallResultInTurn preserves failed result for replayed tool_cal
     };
     const replayed_call = ParsedToolCall{
         .name = "shell",
-        .arguments_json = "{\"command\":\"curl https://example.com --retry 2\"}",
+        .arguments_json = "{\"command\":\"curl https://example.com\"}",
         .tool_call_id = "call_retry_me",
     };
 
@@ -12273,6 +12365,33 @@ test "Agent.redactMessagesForProvider preserves safe image URLs" {
     try std.testing.expectEqualStrings("https://cdn.example.com/public/cat.png", out_parts[0].image_url.url);
 }
 
+test "Agent.redactMessagesForProvider keeps redacted tool-call arguments valid JSON" {
+    const allocator = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+
+    var redactor = redaction.Redactor.init(allocator, .{});
+    defer redactor.deinit();
+
+    const calls = [_]providers.ToolCall{
+        .{
+            .id = "call_1",
+            .name = "pay",
+            .arguments = "{\"card\":4111111111111111,\"note\":\"user\\u0040example.com\"}",
+        },
+    };
+    const messages = [_]ChatMessage{
+        ChatMessage{ .role = .assistant, .content = "", .tool_calls = &calls },
+    };
+
+    const out = try Agent.redactMessagesForProvider(arena.allocator(), &messages, &redactor);
+    const args = out[0].tool_calls.?[0].arguments;
+    try std.testing.expect(std.mem.indexOf(u8, args, "4111111111111111") == null);
+    try std.testing.expect(std.mem.indexOf(u8, args, "example.com") == null);
+    const parsed = try std.json.parseFromSlice(std.json.Value, arena.allocator(), args, .{});
+    try std.testing.expect(parsed.value == .object);
+}
+
 test "Agent.executeTool does not rehydrate redactor placeholders in tool args" {
     // Regression: provider-bound redaction must not become a provider->tool
     // exfiltration channel. Tools receive literal placeholders by default.
@@ -12756,8 +12875,10 @@ const LoopSleepTool = struct {
         const ms: i64 = if (args.get("ms")) |v| (if (v == .integer) v.integer else 0) else 0;
         const tag: []const u8 = if (args.get("tag")) |v| (if (v == .string) v.string else "") else "";
         const now_active = self.stats.active.fetchAdd(1, .monotonic) + 1;
-        const prev_max = self.stats.max_active.load(.monotonic);
-        if (now_active > prev_max) self.stats.max_active.store(now_active, .monotonic);
+        var prev_max = self.stats.max_active.load(.monotonic);
+        while (now_active > prev_max) {
+            prev_max = self.stats.max_active.cmpxchgWeak(prev_max, now_active, .monotonic, .monotonic) orelse break;
+        }
         defer _ = self.stats.active.fetchSub(1, .monotonic);
         if (ms > 0) std_compat.thread.sleep(@intCast(ms * std.time.ns_per_ms));
         return .{ .success = true, .output = try allocator.dupe(u8, tag) };

@@ -253,7 +253,8 @@ Example:
 
 ### `agent.parallel_tools`
 
-- When `true`, independent native tool calls in one round execute concurrently on bounded worker threads (`std.Thread`) and their results are recorded in call order. Tools that declare `execution_mode = .sequential` in their vtable, or `parallel_tools = false`, run serially in call order.
+- When `true`, independent native tool calls in one round execute concurrently on bounded worker threads (`std.Thread`) and their results are recorded in call order.
+- Tools that do not declare an `execution_mode` run serially; a tool opts into concurrency with `execution_mode = .parallel` in its vtable. No built-in tool declares `.parallel` yet, so this option currently only affects tools that opt in.
 - Falls back to sequential execution on single-threaded targets (e.g. WASI).
 
 ### `workspace_audit.llm_triage`
