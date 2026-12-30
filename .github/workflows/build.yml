@@ -34,7 +34,7 @@ jobs:
         run: zig version
 
       - name: Build
-        run: zig build -Doptimize=ReleaseSmall
+        run: zig build -Doptimize=ReleaseSmall -Dtarget=x86_64-linux-musl
 
       - name: Confirm binary
         run: |
