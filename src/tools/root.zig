@@ -179,9 +179,10 @@ pub const ToolSpec = struct {
 
 /// How a tool may be scheduled within a tool round.
 pub const ExecutionMode = enum {
-    /// May run concurrently with other parallel-safe tools (default).
+    /// May run concurrently with other parallel-safe tools (explicit opt-in).
     parallel,
-    /// Must run alone, in call order (e.g. tools mutating shared paths).
+    /// Must run alone, in call order (default; also used by tools that mutate
+    /// shared state such as paths or an MCP stdio session).
     sequential,
 };
 
@@ -221,7 +222,9 @@ pub const Tool = struct {
 
     pub fn executionMode(self: Tool) ExecutionMode {
         if (self.vtable.execution_mode) |f| return f(self.ptr);
-        return .parallel;
+        // Undeclared tools may hold unsynchronized state (e.g. a shared MCP
+        // stdio session): opt into concurrency explicitly.
+        return .sequential;
     }
 
     pub fn spec(self: Tool) ToolSpec {

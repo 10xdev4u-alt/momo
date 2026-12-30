@@ -821,6 +821,13 @@ fn validateValueInner(schema: std.json.Value, value: std.json.Value, path: []con
         }
     }
 
+    if (obj.get("const")) |cv| {
+        if (!jsonValuesEqual(cv, value)) {
+            err.set("value at {s} must equal the const value", .{path});
+            return false;
+        }
+    }
+
     if (obj.get("oneOf")) |ov| {
         if (ov == .array) {
             return validateUnion(obj, ov.array.items, value, path, err, true);
@@ -951,4 +958,20 @@ test "tools: invalid_arguments diagnostic" {
     var parsed3 = try std.json.parseFromSlice(std.json.Value, allocator, "{\"path\":\"a.txt\",\"limit\":10}", .{});
     defer parsed3.deinit();
     try std.testing.expect((try validateArguments(allocator, schema_json, parsed3.value)) == null);
+}
+
+test "tools: invalid_arguments handles oneOf with const branches" {
+    const allocator = std.testing.allocator;
+    const schema_json =
+        \\{"type":"object","required":["mode"],"properties":{"mode":{"oneOf":[{"const":"read"},{"const":"write"}]}}}
+    ;
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, "{\"mode\":\"read\"}", .{});
+    defer parsed.deinit();
+    try std.testing.expect((try validateArguments(allocator, schema_json, parsed.value)) == null);
+
+    var parsed_bad = try std.json.parseFromSlice(std.json.Value, allocator, "{\"mode\":\"delete\"}", .{});
+    defer parsed_bad.deinit();
+    const msg = (try validateArguments(allocator, schema_json, parsed_bad.value)).?;
+    defer allocator.free(msg);
+    try std.testing.expect(std.mem.startsWith(u8, msg, "invalid_arguments:"));
 }

@@ -71,6 +71,11 @@ pub fn tokenEstimate(history: []const OwnedMessage) u64 {
     var total_chars: u64 = 0;
     for (history) |*msg| {
         total_chars += msg.content.len;
+        if (msg.tool_call_id) |id| total_chars += id.len;
+        if (msg.name) |name| total_chars += name.len;
+        for (msg.tool_calls) |tc| {
+            total_chars += tc.id.len + tc.name.len + tc.arguments.len;
+        }
     }
     return (total_chars + 3) / 4;
 }

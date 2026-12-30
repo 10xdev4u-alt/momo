@@ -1207,9 +1207,16 @@ fn buildChatRequestBody(
                     part_count += 1;
                     try buf.appendSlice(allocator, "{\"functionCall\":{\"name\":");
                     try root.appendJsonString(&buf, allocator, call.name);
-                    try buf.appendSlice(allocator, ",\"arguments\":");
+                    try buf.appendSlice(allocator, ",\"args\":");
                     const trimmed_args = std.mem.trim(u8, call.arguments, " \t\r\n");
+                    var valid_object = false;
                     if (trimmed_args.len > 0 and trimmed_args[0] == '{') {
+                        if (std.json.parseFromSlice(std.json.Value, allocator, trimmed_args, .{})) |parsed_args| {
+                            defer parsed_args.deinit();
+                            valid_object = parsed_args.value == .object;
+                        } else |_| {}
+                    }
+                    if (valid_object) {
                         try buf.appendSlice(allocator, trimmed_args);
                     } else {
                         try buf.appendSlice(allocator, "{}");

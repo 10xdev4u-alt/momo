@@ -173,6 +173,9 @@ pub const AnthropicProvider = struct {
         var thinking_parts: std.ArrayListUnmanaged(u8) = .empty;
         defer thinking_parts.deinit(allocator);
 
+        var reasoning_blocks: std.ArrayListUnmanaged(root.ReasoningBlock) = .empty;
+        defer reasoning_blocks.deinit(allocator);
+
         var tool_calls_list: std.ArrayListUnmanaged(ToolCall) = .empty;
 
         if (root_obj.get("content")) |content_arr| {
@@ -182,12 +185,18 @@ pub const AnthropicProvider = struct {
                     const kind = if (obj.get("type")) |t| (if (t == .string) t.string else "") else "";
 
                     if (std.mem.eql(u8, kind, "thinking")) {
-                        if (obj.get("thinking")) |thinking| {
-                            if (thinking == .string and thinking.string.len > 0) {
-                                if (thinking_parts.items.len > 0) {
-                                    try thinking_parts.append(allocator, '\n');
-                                }
-                                try thinking_parts.appendSlice(allocator, thinking.string);
+                        const thinking_text = if (obj.get("thinking")) |thinking| (if (thinking == .string) thinking.string else "") else "";
+                        const signature = if (obj.get("signature")) |sig| (if (sig == .string) sig.string else "") else "";
+                        if (thinking_text.len > 0) {
+                            if (thinking_parts.items.len > 0) {
+                                try thinking_parts.append(allocator, '\n');
+                            }
+                            try thinking_parts.appendSlice(allocator, thinking_text);
+                            if (signature.len > 0) {
+                                try reasoning_blocks.append(allocator, .{
+                                    .thinking = try allocator.dupe(u8, thinking_text),
+                                    .signature = try allocator.dupe(u8, signature),
+                                });
                             }
                         }
                     } else if (std.mem.eql(u8, kind, "text")) {
@@ -242,6 +251,7 @@ pub const AnthropicProvider = struct {
         return .{
             .content = if (text_parts.items.len > 0) try text_parts.toOwnedSlice(allocator) else null,
             .reasoning_content = if (thinking_parts.items.len > 0) try thinking_parts.toOwnedSlice(allocator) else null,
+            .reasoning_blocks = if (reasoning_blocks.items.len > 0) try reasoning_blocks.toOwnedSlice(allocator) else &.{},
             .tool_calls = try tool_calls_list.toOwnedSlice(allocator),
             .usage = usage,
             .model = try allocator.dupe(u8, model_str),
@@ -494,11 +504,24 @@ fn serializeAnthropicMessages(
                 if (calls.len > 0) {
                     try buf.appendSlice(allocator, "{\"role\":\"assistant\",\"content\":[");
                     var first = true;
+                    if (msg.reasoning_blocks) |blocks| {
+                        for (blocks) |block| {
+                            if (block.signature.len == 0 or block.thinking.len == 0) continue;
+                            if (!first) try buf.append(allocator, ',');
+                            first = false;
+                            try buf.appendSlice(allocator, "{\"type\":\"thinking\",\"thinking\":");
+                            try root.appendJsonString(buf, allocator, block.thinking);
+                            try buf.appendSlice(allocator, ",\"signature\":");
+                            try root.appendJsonString(buf, allocator, block.signature);
+                            try buf.append(allocator, '}');
+                        }
+                    }
                     if (msg.content.len > 0) {
+                        if (!first) try buf.append(allocator, ',');
+                        first = false;
                         try buf.appendSlice(allocator, "{\"type\":\"text\",\"text\":");
                         try root.appendJsonString(buf, allocator, msg.content);
                         try buf.append(allocator, '}');
-                        first = false;
                     }
                     for (calls) |call| {
                         if (!first) try buf.append(allocator, ',');
@@ -508,8 +531,17 @@ fn serializeAnthropicMessages(
                         try buf.appendSlice(allocator, ",\"name\":");
                         try root.appendJsonString(buf, allocator, call.name);
                         try buf.appendSlice(allocator, ",\"input\":");
+                        // Only inline a complete JSON object; anything else would
+                        // produce an invalid request body.
                         const trimmed_args = std.mem.trim(u8, call.arguments, " \t\r\n");
+                        var valid_object = false;
                         if (trimmed_args.len > 0 and trimmed_args[0] == '{') {
+                            if (std.json.parseFromSlice(std.json.Value, allocator, trimmed_args, .{})) |parsed_args| {
+                                defer parsed_args.deinit();
+                                valid_object = parsed_args.value == .object;
+                            } else |_| {}
+                        }
+                        if (valid_object) {
                             try buf.appendSlice(allocator, trimmed_args);
                         } else {
                             try buf.appendSlice(allocator, "{}");

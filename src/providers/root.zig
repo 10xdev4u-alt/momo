@@ -153,6 +153,14 @@ pub const Role = enum {
     }
 };
 
+/// A signed thinking block emitted by a reasoning model (Anthropic extended
+/// thinking). Must be replayed unchanged on the assistant turn that carries
+/// `tool_use` blocks when manual thinking is enabled.
+pub const ReasoningBlock = struct {
+    thinking: []const u8,
+    signature: []const u8,
+};
+
 /// A single message in a conversation.
 pub const ChatMessage = struct {
     role: Role,
@@ -167,6 +175,8 @@ pub const ChatMessage = struct {
     /// Native tool calls emitted by an assistant message (OpenAI `tool_calls`,
     /// Anthropic `tool_use`, Gemini `functionCall`).
     tool_calls: ?[]const ToolCall = null,
+    /// Signed thinking blocks for assistant messages (Anthropic extended thinking).
+    reasoning_blocks: ?[]const ReasoningBlock = null,
 
     pub fn system(content: []const u8) ChatMessage {
         return .{ .role = .system, .content = content };
@@ -213,6 +223,8 @@ pub const ChatResponse = struct {
     model: []const u8 = "",
     /// Optional reasoning/thinking content from models that support it (e.g. Claude extended thinking).
     reasoning_content: ?[]const u8 = null,
+    /// Signed thinking blocks to replay on the next assistant tool-use turn.
+    reasoning_blocks: []const ReasoningBlock = &.{},
 
     /// True when the LLM wants to invoke at least one tool.
     pub fn hasToolCalls(self: ChatResponse) bool {
@@ -235,12 +247,18 @@ pub const ChatResponse = struct {
             allocator.free(tc.arguments);
         }
         allocator.free(self.tool_calls);
+        for (self.reasoning_blocks) |rb| {
+            allocator.free(rb.thinking);
+            allocator.free(rb.signature);
+        }
+        if (self.reasoning_blocks.len > 0) allocator.free(self.reasoning_blocks);
         self.content = null;
         self.tool_calls = &.{};
         self.usage = .{};
         self.provider = "";
         self.model = "";
         self.reasoning_content = null;
+        self.reasoning_blocks = &.{};
     }
 };
 
@@ -301,6 +319,12 @@ pub fn freeStreamUnusedChatResponseFields(allocator: std.mem.Allocator, response
     if (response.reasoning_content) |rc| {
         if (rc.len > 0) allocator.free(rc);
     }
+    for (response.reasoning_blocks) |rb| {
+        allocator.free(rb.thinking);
+        allocator.free(rb.signature);
+    }
+    if (response.reasoning_blocks.len > 0) allocator.free(response.reasoning_blocks);
+    response.reasoning_blocks = &.{};
     response.tool_calls = &.{};
     response.provider = "";
     response.reasoning_content = null;

@@ -148,6 +148,9 @@ pub const ToolCallAssembler = struct {
         id: std.ArrayListUnmanaged(u8) = .empty,
         name: std.ArrayListUnmanaged(u8) = .empty,
         arguments: std.ArrayListUnmanaged(u8) = .empty,
+        /// True once the provider signalled the call finished (OpenAI
+        /// `finish_reason`, Anthropic `content_block_stop`).
+        complete: bool = false,
     };
 
     pub fn deinit(self: *ToolCallAssembler, allocator: std.mem.Allocator) void {
@@ -211,8 +214,34 @@ pub const ToolCallAssembler = struct {
         try e.arguments.appendSlice(allocator, partial_json);
     }
 
+    /// Mark every assembled call as finished (OpenAI `finish_reason` chunk).
+    pub fn markAllComplete(self: *ToolCallAssembler) void {
+        for (self.entries.items) |*e| e.complete = true;
+    }
+
+    /// Mark one call as finished (Anthropic `content_block_stop`).
+    pub fn markComplete(self: *ToolCallAssembler, index: usize) void {
+        for (self.entries.items) |*e| {
+            if (e.index == index) {
+                e.complete = true;
+                return;
+            }
+        }
+    }
+
     /// Produce the assembled tool calls in index order. Empty names are dropped.
     pub fn finish(self: *ToolCallAssembler, allocator: std.mem.Allocator) ![]root.ToolCall {
+        return self.finishInternal(allocator, false);
+    }
+
+    /// Like `finish`, but only returns calls the provider signalled as finished.
+    /// Used on partial-stream recovery so a call whose argument bytes never
+    /// arrived is never executed with invented arguments.
+    pub fn finishComplete(self: *ToolCallAssembler, allocator: std.mem.Allocator) ![]root.ToolCall {
+        return self.finishInternal(allocator, true);
+    }
+
+    fn finishInternal(self: *ToolCallAssembler, allocator: std.mem.Allocator, only_complete: bool) ![]root.ToolCall {
         if (self.entries.items.len == 0) return &.{};
         std.mem.sort(Entry, self.entries.items, {}, struct {
             fn lt(_: void, a: Entry, b: Entry) bool {
@@ -230,6 +259,7 @@ pub const ToolCallAssembler = struct {
         }
         for (self.entries.items) |*e| {
             if (e.name.items.len == 0) continue;
+            if (only_complete and !e.complete) continue;
             const id = try allocator.dupe(u8, e.id.items);
             errdefer allocator.free(id);
             const name = try allocator.dupe(u8, e.name.items);
@@ -293,12 +323,29 @@ pub fn parseOpenAiToolCallDeltas(allocator: std.mem.Allocator, json_str: []const
 
 /// Parse an OpenAI SSE line for tool-call deltas and apply them to the assembler.
 /// Returns true when the line carried tool-call deltas (caller should not text-parse it).
+fn openAiChunkHasFinishReason(data: []const u8) bool {
+    const parsed = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, data, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const choices = parsed.value.object.get("choices") orelse return false;
+    if (choices != .array or choices.array.items.len == 0) return false;
+    const first = choices.array.items[0];
+    if (first != .object) return false;
+    const reason = first.object.get("finish_reason") orelse return false;
+    return reason == .string and reason.string.len > 0;
+}
+
 fn applyOpenAiToolCallLine(allocator: std.mem.Allocator, assembler: *ToolCallAssembler, line: []const u8) !bool {
     const trimmed = std_compat.mem.trimRight(u8, line, "\r");
     if (!std.mem.startsWith(u8, trimmed, "data:")) return false;
     const data = if (trimmed.len > 5 and trimmed[5] == ' ') trimmed[6..] else trimmed[5..];
     if (data.len == 0 or std.mem.eql(u8, data, "[DONE]")) return false;
-    if (std.mem.indexOf(u8, data, "tool_calls") == null) return false;
+    if (std.mem.indexOf(u8, data, "tool_calls") == null) {
+        if (std.mem.indexOf(u8, data, "finish_reason") != null and openAiChunkHasFinishReason(data)) {
+            assembler.markAllComplete();
+        }
+        return false;
+    }
     const deltas = parseOpenAiToolCallDeltas(allocator, data) catch return false;
     defer {
         for (deltas) |*d| d.deinit(allocator);
@@ -307,6 +354,9 @@ fn applyOpenAiToolCallLine(allocator: std.mem.Allocator, assembler: *ToolCallAss
     if (deltas.len == 0) return false;
     for (deltas) |d| {
         try assembler.addOpenAiDelta(allocator, d.index, d.id, d.name, d.arguments);
+    }
+    if (std.mem.indexOf(u8, data, "finish_reason") != null and openAiChunkHasFinishReason(data)) {
+        assembler.markAllComplete();
     }
     return true;
 }
@@ -322,7 +372,8 @@ fn applyAnthropicToolCallLine(
     const trimmed = std_compat.mem.trimRight(u8, line, "\r");
     const is_start = std.mem.eql(u8, current_event, "content_block_start");
     const is_delta = std.mem.eql(u8, current_event, "content_block_delta");
-    if (!is_start and !is_delta) return false;
+    const is_stop = std.mem.eql(u8, current_event, "content_block_stop");
+    if (!is_start and !is_delta and !is_stop) return false;
     if (!std.mem.startsWith(u8, trimmed, "data:")) return false;
     const data = if (trimmed.len > 5 and trimmed[5] == ' ') trimmed[6..] else trimmed[5..];
 
@@ -336,6 +387,11 @@ fn applyAnthropicToolCallLine(
         }
         break :blk 0;
     };
+
+    if (is_stop) {
+        assembler.markComplete(index);
+        return false;
+    }
 
     if (is_start) {
         const cb = obj.get("content_block") orelse return false;
@@ -820,7 +876,7 @@ pub fn curlStream(
             log.warn("curlStream proceeding despite wait failure after partial stream output", .{});
             try closeReasoningBlock(allocator, &accumulated, &in_reasoning, callback, ctx);
             callback(ctx, root.StreamChunk.finalChunk());
-            return finalizeStreamResult(allocator, accumulated.items, stream_usage, try tool_assembler.finish(allocator));
+            return finalizeStreamResult(allocator, accumulated.items, stream_usage, try tool_assembler.finishComplete(allocator));
         }
         return error.CurlWaitError;
     };
@@ -833,7 +889,7 @@ pub fn curlStream(
                 log.warn("curlStream exit code {d} after partial stream output; returning accumulated output", .{code});
                 try closeReasoningBlock(allocator, &accumulated, &in_reasoning, callback, ctx);
                 callback(ctx, root.StreamChunk.finalChunk());
-                return finalizeStreamResult(allocator, accumulated.items, stream_usage, try tool_assembler.finish(allocator));
+                return finalizeStreamResult(allocator, accumulated.items, stream_usage, try tool_assembler.finishComplete(allocator));
             }
             return error.CurlFailed;
         },
@@ -842,7 +898,7 @@ pub fn curlStream(
                 log.warn("curlStream abnormal termination after partial stream output; returning accumulated output", .{});
                 try closeReasoningBlock(allocator, &accumulated, &in_reasoning, callback, ctx);
                 callback(ctx, root.StreamChunk.finalChunk());
-                return finalizeStreamResult(allocator, accumulated.items, stream_usage, try tool_assembler.finish(allocator));
+                return finalizeStreamResult(allocator, accumulated.items, stream_usage, try tool_assembler.finishComplete(allocator));
             }
             return error.CurlFailed;
         },
@@ -1117,7 +1173,7 @@ pub fn curlStreamAnthropic(
         if (root.shouldRecoverPartialStream(accumulated.items.len, saw_done)) {
             log.warn("curlStreamAnthropic proceeding despite wait failure after partial stream output", .{});
             callback(ctx, root.StreamChunk.finalChunk());
-            return finalizeStreamResult(allocator, accumulated.items, anthropic_usage, try tool_assembler.finish(allocator));
+            return finalizeStreamResult(allocator, accumulated.items, anthropic_usage, try tool_assembler.finishComplete(allocator));
         }
         return error.CurlWaitError;
     };
@@ -1126,7 +1182,7 @@ pub fn curlStreamAnthropic(
             if (root.shouldRecoverPartialStream(accumulated.items.len, saw_done)) {
                 log.warn("curlStreamAnthropic exit code {d} after partial stream output; returning accumulated output", .{code});
                 callback(ctx, root.StreamChunk.finalChunk());
-                return finalizeStreamResult(allocator, accumulated.items, anthropic_usage, try tool_assembler.finish(allocator));
+                return finalizeStreamResult(allocator, accumulated.items, anthropic_usage, try tool_assembler.finishComplete(allocator));
             }
             return error.CurlFailed;
         },
@@ -1134,7 +1190,7 @@ pub fn curlStreamAnthropic(
             if (root.shouldRecoverPartialStream(accumulated.items.len, saw_done)) {
                 log.warn("curlStreamAnthropic abnormal termination after partial stream output; returning accumulated output", .{});
                 callback(ctx, root.StreamChunk.finalChunk());
-                return finalizeStreamResult(allocator, accumulated.items, anthropic_usage, try tool_assembler.finish(allocator));
+                return finalizeStreamResult(allocator, accumulated.items, anthropic_usage, try tool_assembler.finishComplete(allocator));
             }
             return error.CurlFailed;
         },
@@ -1546,6 +1602,40 @@ test "sse: assembles streamed openai tool call deltas" {
     try std.testing.expectEqualStrings("{\"path\":\"README.md\"}", calls[0].arguments);
     try std.testing.expectEqualStrings("call_b", calls[1].id);
     try std.testing.expectEqualStrings("{\"path\":\"src/main.zig\"}", calls[1].arguments);
+}
+
+test "sse: recovery excludes unfinished tool calls" {
+    const allocator = std.testing.allocator;
+    var assembler = ToolCallAssembler{};
+    defer assembler.deinit(allocator);
+
+    _ = try applyOpenAiToolCallLine(
+        allocator,
+        &assembler,
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_x\",\"function\":{\"name\":\"screenshot\",\"arguments\":\"{\\\"pa\"}}]}}]}",
+    );
+    // No finish_reason yet: recovery must not surface the unfinished call.
+    const incomplete = try assembler.finishComplete(allocator);
+    defer allocator.free(incomplete);
+    try std.testing.expectEqual(@as(usize, 0), incomplete.len);
+
+    // Once finish_reason arrives the call is complete.
+    _ = try applyOpenAiToolCallLine(
+        allocator,
+        &assembler,
+        "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"th\\\":\\\"a.png\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}",
+    );
+    const complete = try assembler.finishComplete(allocator);
+    defer {
+        for (complete) |tc| {
+            allocator.free(tc.id);
+            allocator.free(tc.name);
+            allocator.free(tc.arguments);
+        }
+        allocator.free(complete);
+    }
+    try std.testing.expectEqual(@as(usize, 1), complete.len);
+    try std.testing.expectEqualStrings("{\"path\":\"a.png\"}", complete[0].arguments);
 }
 
 test "sse: assembles anthropic input_json_delta" {
