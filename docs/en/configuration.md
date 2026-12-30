@@ -230,6 +230,32 @@ Example:
 }
 ```
 
+### `agent.prompt_style`
+
+- Selects how the system prompt is assembled: `"sections"` (default) renders named sections from `src/agent/sections.zig` (base persona, project context, skills, safety, channel-gated attachments/choices, environment, tools protocol) and diffs them against the last shown section map for positional deltas; `"legacy"` keeps the previous single concatenated prompt builder as an escape hatch.
+- Channel-only sections (`channel_attachments`, `channel_choices`, `group_chat`) are emitted only for channels that support those markers (Telegram). On the CLI they are omitted.
+- No wall-clock date/time is embedded in the cached system text.
+
+Example:
+
+```json
+{
+  "agent": {
+    "prompt_style": "sections"
+  }
+}
+```
+
+### `agent.max_tool_result_chars`
+
+- Per-tool-result character budget (default `32000`; `0` disables it).
+- Results above the budget are truncated to head + tail halves with a `[... truncated N chars; full output at <path>]` notice; the full output is written to `<workspace>/.nullclaw/tool-outputs/<call_id>_<index>.txt`.
+
+### `agent.parallel_tools`
+
+- When `true`, independent native tool calls in one round execute concurrently on bounded worker threads (`std.Thread`) and their results are recorded in call order. Tools that declare `execution_mode = .sequential` in their vtable, or `parallel_tools = false`, run serially in call order.
+- Falls back to sequential execution on single-threaded targets (e.g. WASI).
+
 ### `workspace_audit.llm_triage`
 
 - Selects the provider/model used by `nullclaw workspace audit --llm-triage external`.
