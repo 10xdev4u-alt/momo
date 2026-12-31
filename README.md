@@ -850,7 +850,7 @@ Config (`config.json`):
 ```
 
 - `server.node_id` overrides the node identity; when unset the node mints a UUIDv7 on first boot and persists it in its SQLite `session_documents` (`__team_node__/identity`).
-- `server.team_id` maps onto the memory engine's `instance_id` (`team:<id>`) when unset, so Postgres and Redis memory backends share one knowledge namespace across team nodes.
+- Shared memory across nodes: set the same `memory.instance_id` in every node's `config.json` (with Postgres or Redis memory backends) so all team nodes read and write one knowledge namespace. `server.team_id` is reported in `/api/v1/node` and used as metadata only.
 - `GET /api/v1/node` returns the node identity and capabilities; `GET /api/v1/peers` returns the peer roster (never tokens). `/.well-known/agent-card.json` advertises `nodeId`.
 - Cross-node delegation: the `delegate_to_peer` tool (model-invoked) or `nullclaw team delegate <peer> --prompt "..." [--agent NAME] [--session ID]`. The request carries `metadata.origin_node` (and optional `metadata.agent`) over A2A; the target records the session as `peer:<origin>:agent:<agent>:<session>` and writes `sender = {"kind":"agent","node_id":"<origin>"}` plus `origin_node_id` on the delegated entry. The caller receives the target's report.
 - Portable sessions: `nullclaw team export <session> [--out FILE]` writes a `momo.session.v1` JSON document; `nullclaw team import <session> --in FILE` imports it preserving entry ids, order, origin node and sender blocks so the transcript replays identically.
