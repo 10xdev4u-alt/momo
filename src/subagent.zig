@@ -81,6 +81,9 @@ pub const TaskRunRequest = struct {
     observer: ?observability.Observer = null,
     /// Parent agent tool allowlist to inherit (W7/W9).
     allowlist: ?[]const []const u8 = null,
+    /// Subagent task id and origin session key for conversation lineage (W9).
+    task_id: u64 = 0,
+    parent_session_id: ?[]const u8 = null,
 };
 
 pub const TaskRunnerFn = *const fn (allocator: Allocator, request: TaskRunRequest) anyerror![]const u8;
@@ -696,6 +699,8 @@ fn subagentThreadFn(ctx: *ThreadContext) void {
             .configured_providers = ctx.manager.configured_providers,
             .observer = ctx.manager.observer,
             .allowlist = inherited_allowlist,
+            .task_id = ctx.task_id,
+            .parent_session_id = if (ctx.manager.tasks.get(ctx.task_id)) |st| st.session_key else null,
         };
 
         const result = runner(ctx.manager.allocator, request) catch |err| {
