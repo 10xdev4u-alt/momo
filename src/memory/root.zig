@@ -9,7 +9,9 @@
 
 const std = @import("std");
 const std_compat = @import("compat");
+const builtin = @import("builtin");
 const build_options = @import("build_options");
+const team_enabled = build_options.enable_team or builtin.is_test;
 const config_types = @import("../config_types.zig");
 const fs_compat = @import("../fs_compat.zig");
 const governance = @import("../governance.zig");
@@ -279,6 +281,7 @@ pub const SessionStore = struct {
         deleteSessionEntry: ?*const fn (ptr: *anyopaque, entry_id: []const u8) anyerror!void = null,
         clearSessionEntries: ?*const fn (ptr: *anyopaque, session_id: []const u8) anyerror!void = null,
         loadSessionEntries: ?*const fn (ptr: *anyopaque, allocator: std.mem.Allocator, session_id: []const u8) anyerror![]SessionEntry = null,
+        importSessionEntries: if (team_enabled) ?*const fn (ptr: *anyopaque, session_id: []const u8, entries_json: []const u8) anyerror!usize else void = if (team_enabled) null else {},
         setSessionDocument: ?*const fn (ptr: *anyopaque, session_id: []const u8, key: []const u8, value_json: []const u8) anyerror!void = null,
         getSessionDocument: ?*const fn (ptr: *anyopaque, allocator: std.mem.Allocator, session_id: []const u8, key: []const u8) anyerror!?[]u8 = null,
         saveSessionTask: ?*const fn (ptr: *anyopaque, task: SessionTask) anyerror!void = null,
@@ -359,6 +362,15 @@ pub const SessionStore = struct {
     pub fn loadEntries(self: SessionStore, allocator: std.mem.Allocator, session_id: []const u8) ![]SessionEntry {
         const func = self.vtable.loadSessionEntries orelse return error.NotSupported;
         return func(self.ptr, allocator, session_id);
+    }
+
+    /// Team (Phase 5): import portable transcript entries preserving ids/order.
+    pub fn importEntries(self: SessionStore, session_id: []const u8, entries_json: []const u8) !usize {
+        if (comptime team_enabled) {
+            const func = self.vtable.importSessionEntries orelse return error.NotSupported;
+            return func(self.ptr, session_id, entries_json);
+        }
+        return error.NotSupported;
     }
 
     pub fn setDocument(self: SessionStore, session_id: []const u8, key: []const u8, value_json: []const u8) !void {

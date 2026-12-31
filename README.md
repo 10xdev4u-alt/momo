@@ -830,6 +830,35 @@ curl -X POST -H "Authorization: Bearer $TOKEN" \
 
 See [Gateway API docs](docs/en/gateway-api.md) for full A2A reference including streaming, task lifecycle, and configuration details.
 
+### Team of agents (multi-node, Phase 5)
+
+Multi-node support is compiled out of the default build behind default-off flags. Build it with:
+
+```bash
+zig build -Doptimize=ReleaseSmall -Dtarget=x86_64-linux-musl -Denable_team=true -Dweb_ui_events=true
+```
+
+Config (`config.json`):
+
+```json
+{
+  "server": { "node_id": "node-a", "name": "node-a", "base_url": "http://10.0.0.5:3000", "team_id": "team-1" },
+  "peers": [
+    { "id": "node-b", "url": "http://10.0.0.6:3000", "token": "<peer bearer token>", "agents": ["main", "coder"] }
+  ]
+}
+```
+
+- `server.node_id` overrides the node identity; when unset the node mints a UUIDv7 on first boot and persists it in its SQLite `session_documents` (`__team_node__/identity`).
+- `server.team_id` maps onto the memory engine's `instance_id` (`team:<id>`) when unset, so Postgres and Redis memory backends share one knowledge namespace across team nodes.
+- `GET /api/v1/node` returns the node identity and capabilities; `GET /api/v1/peers` returns the peer roster (never tokens). `/.well-known/agent-card.json` advertises `nodeId`.
+- Cross-node delegation: the `delegate_to_peer` tool (model-invoked) or `nullclaw team delegate <peer> --prompt "..." [--agent NAME] [--session ID]`. The request carries `metadata.origin_node` (and optional `metadata.agent`) over A2A; the target records the session as `peer:<origin>:agent:<agent>:<session>` and writes `sender = {"kind":"agent","node_id":"<origin>"}` plus `origin_node_id` on the delegated entry. The caller receives the target's report.
+- Portable sessions: `nullclaw team export <session> [--out FILE]` writes a `momo.session.v1` JSON document; `nullclaw team import <session> --in FILE` imports it preserving entry ids, order, origin node and sender blocks so the transcript replays identically.
+- `-Dweb_ui_events=true` adds read-only `GET /api/v1/sessions`, `/api/v1/models`, `/api/v1/agents` endpoints for the Roam SPA.
+- `-Dembed_ui` reserves the packaging flag for embedded Momo Roam assets (default off; the SPA lives in the `momo-roam` repo).
+
+End-to-end check: `bash scripts/team_e2e.sh ./zig-out/bin/nullclaw` starts two gateways against a mock OpenAI provider, delegates A → B, verifies B's transcript sender/origin and the export/import round-trip.
+
 ### Media transcription
 
 `POST /media/transcribe` accepts JSON with `audio_base64`, `mime_type`, `source`, and optional `language`, then returns `{"text":"..."}` plus metadata. Configure STT under `tools.media.audio`; remote custom STT endpoints must use HTTPS. Raise `gateway.max_body_size_bytes`, `gateway.request_timeout_secs`, and `gateway.webhook_rate_limit_per_minute` for live desktop audio chunking.

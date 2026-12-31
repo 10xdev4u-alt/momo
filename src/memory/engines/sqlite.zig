@@ -12,6 +12,8 @@
 const std = @import("std");
 const std_compat = @import("compat");
 const builtin = @import("builtin");
+const build_options = @import("build_options");
+const team_enabled = build_options.enable_team or builtin.is_test;
 const root = @import("../root.zig");
 const Memory = root.Memory;
 const MemoryCategory = root.MemoryCategory;
@@ -1114,42 +1116,93 @@ pub const SqliteMemory = struct {
         });
     }
 
+    /// Team (Phase 5): the origin node id recorded alongside a sender block.
+    fn originFromSenderJson(self: *Self, sender_json: ?[]const u8) []const u8 {
+        if (comptime !team_enabled) return "";
+        const sender = sender_json orelse return "";
+        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, sender, .{}) catch return "";
+        defer parsed.deinit();
+        if (parsed.value != .object) return "";
+        const node_v = parsed.value.object.get("node_id") orelse return "";
+        if (node_v != .string) return "";
+        return self.allocator.dupe(u8, node_v.string) catch "";
+    }
+
     pub fn appendEntry(self: *Self, session_id: []const u8, kind: []const u8, data_json: []const u8, sender_json: ?[]const u8) !root.SessionEntry {
-        const id = try newEntryId(self.allocator);
-        errdefer self.allocator.free(id);
+        if (comptime !team_enabled) {
+            const id = try newEntryId(self.allocator);
+            errdefer self.allocator.free(id);
 
-        // Atomic append: sequence calculation and insert are a single SQL
-        // statement, so concurrent turns for one session cannot collide on seq.
-        const sql =
-            "INSERT INTO session_entries (id, session_id, seq, kind, origin_node_id, sender_json, data_json) " ++
-            "VALUES (?1, ?2, (SELECT COALESCE(MAX(seq), 0) + 1 FROM session_entries WHERE session_id = ?2), ?3, '', ?4, ?5) " ++
-            "RETURNING seq";
-        var stmt: ?*c.sqlite3_stmt = null;
-        if (c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null) != c.SQLITE_OK) return error.PrepareFailed;
-        defer _ = c.sqlite3_finalize(stmt);
-        _ = c.sqlite3_bind_text(stmt, 1, id.ptr, @intCast(id.len), SQLITE_STATIC);
-        _ = c.sqlite3_bind_text(stmt, 2, session_id.ptr, @intCast(session_id.len), SQLITE_STATIC);
-        _ = c.sqlite3_bind_text(stmt, 3, kind.ptr, @intCast(kind.len), SQLITE_STATIC);
-        if (sender_json) |sender| {
-            _ = c.sqlite3_bind_text(stmt, 4, sender.ptr, @intCast(sender.len), SQLITE_STATIC);
+            // Atomic append: sequence calculation and insert are a single SQL
+            // statement, so concurrent turns for one session cannot collide on seq.
+            const sql =
+                "INSERT INTO session_entries (id, session_id, seq, kind, origin_node_id, sender_json, data_json) " ++
+                "VALUES (?1, ?2, (SELECT COALESCE(MAX(seq), 0) + 1 FROM session_entries WHERE session_id = ?2), ?3, '', ?4, ?5) " ++
+                "RETURNING seq";
+            var stmt: ?*c.sqlite3_stmt = null;
+            if (c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null) != c.SQLITE_OK) return error.PrepareFailed;
+            defer _ = c.sqlite3_finalize(stmt);
+            _ = c.sqlite3_bind_text(stmt, 1, id.ptr, @intCast(id.len), SQLITE_STATIC);
+            _ = c.sqlite3_bind_text(stmt, 2, session_id.ptr, @intCast(session_id.len), SQLITE_STATIC);
+            _ = c.sqlite3_bind_text(stmt, 3, kind.ptr, @intCast(kind.len), SQLITE_STATIC);
+            if (sender_json) |sender| {
+                _ = c.sqlite3_bind_text(stmt, 4, sender.ptr, @intCast(sender.len), SQLITE_STATIC);
+            } else {
+                _ = c.sqlite3_bind_null(stmt, 4);
+            }
+            _ = c.sqlite3_bind_text(stmt, 5, data_json.ptr, @intCast(data_json.len), SQLITE_STATIC);
+            if (c.sqlite3_step(stmt) != c.SQLITE_ROW) return error.StepFailed;
+            const seq_val = c.sqlite3_column_int64(stmt, 0);
+            const seq: u64 = if (seq_val > 0) @intCast(seq_val) else 1;
+
+            return .{
+                .id = id,
+                .session_id = try self.allocator.dupe(u8, session_id),
+                .seq = seq,
+                .kind = try self.allocator.dupe(u8, kind),
+                .origin_node_id = try self.allocator.dupe(u8, ""),
+                .sender_json = if (sender_json) |sender| try self.allocator.dupe(u8, sender) else null,
+                .data_json = try self.allocator.dupe(u8, data_json),
+                .created_at = try self.allocator.dupe(u8, ""),
+            };
         } else {
-            _ = c.sqlite3_bind_null(stmt, 4);
-        }
-        _ = c.sqlite3_bind_text(stmt, 5, data_json.ptr, @intCast(data_json.len), SQLITE_STATIC);
-        if (c.sqlite3_step(stmt) != c.SQLITE_ROW) return error.StepFailed;
-        const seq_val = c.sqlite3_column_int64(stmt, 0);
-        const seq: u64 = if (seq_val > 0) @intCast(seq_val) else 1;
+            const id = try newEntryId(self.allocator);
+            errdefer self.allocator.free(id);
+            const origin_node: []const u8 = self.originFromSenderJson(sender_json);
+            defer if (origin_node.len > 0) self.allocator.free(origin_node);
 
-        return .{
-            .id = id,
-            .session_id = try self.allocator.dupe(u8, session_id),
-            .seq = seq,
-            .kind = try self.allocator.dupe(u8, kind),
-            .origin_node_id = try self.allocator.dupe(u8, ""),
-            .sender_json = if (sender_json) |sender| try self.allocator.dupe(u8, sender) else null,
-            .data_json = try self.allocator.dupe(u8, data_json),
-            .created_at = try self.allocator.dupe(u8, ""),
-        };
+            const sql =
+                "INSERT INTO session_entries (id, session_id, seq, kind, origin_node_id, sender_json, data_json) " ++
+                "VALUES (?1, ?2, (SELECT COALESCE(MAX(seq), 0) + 1 FROM session_entries WHERE session_id = ?2), ?3, ?4, ?5, ?6) " ++
+                "RETURNING seq";
+            var stmt: ?*c.sqlite3_stmt = null;
+            if (c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null) != c.SQLITE_OK) return error.PrepareFailed;
+            defer _ = c.sqlite3_finalize(stmt);
+            _ = c.sqlite3_bind_text(stmt, 1, id.ptr, @intCast(id.len), SQLITE_STATIC);
+            _ = c.sqlite3_bind_text(stmt, 2, session_id.ptr, @intCast(session_id.len), SQLITE_STATIC);
+            _ = c.sqlite3_bind_text(stmt, 3, kind.ptr, @intCast(kind.len), SQLITE_STATIC);
+            _ = c.sqlite3_bind_text(stmt, 4, origin_node.ptr, @intCast(origin_node.len), SQLITE_STATIC);
+            if (sender_json) |sender| {
+                _ = c.sqlite3_bind_text(stmt, 5, sender.ptr, @intCast(sender.len), SQLITE_STATIC);
+            } else {
+                _ = c.sqlite3_bind_null(stmt, 5);
+            }
+            _ = c.sqlite3_bind_text(stmt, 6, data_json.ptr, @intCast(data_json.len), SQLITE_STATIC);
+            if (c.sqlite3_step(stmt) != c.SQLITE_ROW) return error.StepFailed;
+            const seq_val = c.sqlite3_column_int64(stmt, 0);
+            const seq: u64 = if (seq_val > 0) @intCast(seq_val) else 1;
+
+            return .{
+                .id = id,
+                .session_id = try self.allocator.dupe(u8, session_id),
+                .seq = seq,
+                .kind = try self.allocator.dupe(u8, kind),
+                .origin_node_id = try self.allocator.dupe(u8, origin_node),
+                .sender_json = if (sender_json) |sender| try self.allocator.dupe(u8, sender) else null,
+                .data_json = try self.allocator.dupe(u8, data_json),
+                .created_at = try self.allocator.dupe(u8, ""),
+            };
+        }
     }
 
     pub fn updateEntry(self: *Self, entry_id: []const u8, data_json: []const u8) !void {
@@ -1215,6 +1268,61 @@ pub const SqliteMemory = struct {
             });
         }
         return list.toOwnedSlice(allocator);
+    }
+
+    /// Team (Phase 5): import normalized portable entries, preserving ids,
+    /// sequence, origin node, sender blocks and timestamps.
+    pub fn importEntries(self: *Self, session_id: []const u8, entries_json: []const u8) !usize {
+        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, entries_json, .{}) catch return error.InvalidEntries;
+        defer parsed.deinit();
+        if (parsed.value != .array) return error.InvalidEntries;
+
+        const sql =
+            "INSERT OR REPLACE INTO session_entries " ++
+            "(id, session_id, seq, kind, origin_node_id, sender_json, data_json, created_at) " ++
+            "VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
+        var stmt: ?*c.sqlite3_stmt = null;
+        if (c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null) != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+
+        var count: usize = 0;
+        for (parsed.value.array.items) |item| {
+            if (item != .object) return error.InvalidEntries;
+            const o = item.object;
+            const id_v = o.get("id") orelse return error.InvalidEntries;
+            const kind_v = o.get("kind") orelse return error.InvalidEntries;
+            const data_v = o.get("data_json") orelse return error.InvalidEntries;
+            if (id_v != .string or kind_v != .string or data_v != .string) return error.InvalidEntries;
+            const seq_v = o.get("seq");
+            const seq: i64 = if (seq_v) |v| (if (v == .integer) v.integer else 0) else 0;
+            const origin_v = o.get("origin_node_id");
+            const origin: []const u8 = if (origin_v) |v| (if (v == .string) v.string else "") else "";
+            const created_v = o.get("created_at");
+            const created: []const u8 = if (created_v) |v| (if (v == .string) v.string else "") else "";
+            const sender_v = o.get("sender_json");
+
+            _ = c.sqlite3_reset(stmt);
+            _ = c.sqlite3_clear_bindings(stmt);
+            _ = c.sqlite3_bind_text(stmt, 1, id_v.string.ptr, @intCast(id_v.string.len), SQLITE_STATIC);
+            _ = c.sqlite3_bind_text(stmt, 2, session_id.ptr, @intCast(session_id.len), SQLITE_STATIC);
+            _ = c.sqlite3_bind_int64(stmt, 3, seq);
+            _ = c.sqlite3_bind_text(stmt, 4, kind_v.string.ptr, @intCast(kind_v.string.len), SQLITE_STATIC);
+            _ = c.sqlite3_bind_text(stmt, 5, origin.ptr, @intCast(origin.len), SQLITE_STATIC);
+            if (sender_v) |sv| {
+                if (sv == .string) {
+                    _ = c.sqlite3_bind_text(stmt, 6, sv.string.ptr, @intCast(sv.string.len), SQLITE_STATIC);
+                } else {
+                    _ = c.sqlite3_bind_null(stmt, 6);
+                }
+            } else {
+                _ = c.sqlite3_bind_null(stmt, 6);
+            }
+            _ = c.sqlite3_bind_text(stmt, 7, data_v.string.ptr, @intCast(data_v.string.len), SQLITE_STATIC);
+            _ = c.sqlite3_bind_text(stmt, 8, created.ptr, @intCast(created.len), SQLITE_STATIC);
+            if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.StepFailed;
+            count += 1;
+        }
+        return count;
     }
 
     fn colTextDup(allocator: std.mem.Allocator, stmt: ?*c.sqlite3_stmt, col: c_int) !?[]const u8 {
@@ -1404,6 +1512,11 @@ pub const SqliteMemory = struct {
         return self_.loadEntries(allocator, session_id);
     }
 
+    fn implSessionImportEntries(ptr: *anyopaque, session_id: []const u8, entries_json: []const u8) anyerror!usize {
+        const self_: *Self = @ptrCast(@alignCast(ptr));
+        return self_.importEntries(session_id, entries_json);
+    }
+
     fn implSessionSetDocument(ptr: *anyopaque, session_id: []const u8, key: []const u8, value_json: []const u8) anyerror!void {
         const self_: *Self = @ptrCast(@alignCast(ptr));
         return self_.setDocument(session_id, key, value_json);
@@ -1429,27 +1542,31 @@ pub const SqliteMemory = struct {
         return self_.listTasks(allocator, session_id, state);
     }
 
-    const session_vtable = root.SessionStore.VTable{
-        .saveMessage = &implSessionSaveMessage,
-        .loadMessages = &implSessionLoadMessages,
-        .clearMessages = &implSessionClearMessages,
-        .clearAutoSaved = &implSessionClearAutoSaved,
-        .saveUsage = &implSessionSaveUsage,
-        .loadUsage = &implSessionLoadUsage,
-        .countSessions = &implSessionCountSessions,
-        .listSessions = &implSessionListSessions,
-        .countDetailedMessages = &implSessionCountDetailedMessages,
-        .loadMessagesDetailed = &implSessionLoadMessagesDetailed,
-        .appendSessionEntry = &implSessionAppendEntry,
-        .updateSessionEntry = &implSessionUpdateEntry,
-        .deleteSessionEntry = &implSessionDeleteEntry,
-        .clearSessionEntries = &implSessionClearEntries,
-        .loadSessionEntries = &implSessionLoadEntries,
-        .setSessionDocument = &implSessionSetDocument,
-        .getSessionDocument = &implSessionGetDocument,
-        .saveSessionTask = &implSessionSaveTask,
-        .updateSessionTask = &implSessionUpdateTask,
-        .listSessionTasks = &implSessionListTasks,
+    const session_vtable = blk: {
+        var vt = root.SessionStore.VTable{
+            .saveMessage = &implSessionSaveMessage,
+            .loadMessages = &implSessionLoadMessages,
+            .clearMessages = &implSessionClearMessages,
+            .clearAutoSaved = &implSessionClearAutoSaved,
+            .saveUsage = &implSessionSaveUsage,
+            .loadUsage = &implSessionLoadUsage,
+            .countSessions = &implSessionCountSessions,
+            .listSessions = &implSessionListSessions,
+            .countDetailedMessages = &implSessionCountDetailedMessages,
+            .loadMessagesDetailed = &implSessionLoadMessagesDetailed,
+            .appendSessionEntry = &implSessionAppendEntry,
+            .updateSessionEntry = &implSessionUpdateEntry,
+            .deleteSessionEntry = &implSessionDeleteEntry,
+            .clearSessionEntries = &implSessionClearEntries,
+            .loadSessionEntries = &implSessionLoadEntries,
+            .setSessionDocument = &implSessionSetDocument,
+            .getSessionDocument = &implSessionGetDocument,
+            .saveSessionTask = &implSessionSaveTask,
+            .updateSessionTask = &implSessionUpdateTask,
+            .listSessionTasks = &implSessionListTasks,
+        };
+        if (team_enabled) vt.importSessionEntries = &implSessionImportEntries;
+        break :blk vt;
     };
 
     pub fn sessionStore(self: *Self) root.SessionStore {

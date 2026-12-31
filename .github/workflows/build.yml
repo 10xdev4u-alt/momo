@@ -53,6 +53,14 @@ jobs:
             zig build test --summary all -Dtarget=x86_64-linux-musl
           fi
 
+      - name: Build team binary (Phase 5 flags)
+        run: |
+          zig build -Doptimize=ReleaseSmall -Dtarget=x86_64-linux-musl -Denable_team=true -Dweb_ui_events=true --prefix zig-out-team
+          stat -c 'team binary size: %s bytes' zig-out-team/bin/nullclaw
+
+      - name: Team of agents e2e
+        run: bash scripts/team_e2e.sh ./zig-out-team/bin/nullclaw
+
       - name: Upload binary artifact
         uses: actions/upload-artifact@v4
         with:

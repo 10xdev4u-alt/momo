@@ -16,6 +16,8 @@ const ConversationContext = @import("agent/prompt.zig").ConversationContext;
 const buildConversationContext = @import("agent/prompt.zig").buildConversationContext;
 const streaming = @import("streaming.zig");
 const agent_mod = @import("agent/root.zig");
+const team_mod = @import("team.zig");
+const team_enabled = team_mod.enabled;
 
 const log = std.log.scoped(.a2a);
 
@@ -171,6 +173,72 @@ pub const TaskRegistry = struct {
         errdefer self.allocator.free(owned_context_id);
 
         const session_key = try std.fmt.allocPrint(self.allocator, "a2a:{s}", .{owned_context_id});
+        errdefer self.allocator.free(session_key);
+
+        const owned_text = try self.allocator.dupe(u8, user_text);
+        errdefer self.allocator.free(owned_text);
+
+        const empty_agent = try self.allocator.dupe(u8, "");
+        errdefer self.allocator.free(empty_agent);
+
+        const now = std_compat.time.timestamp();
+
+        const task = try self.allocator.create(TaskRecord);
+        errdefer self.allocator.destroy(task);
+
+        task.* = .{
+            .id = task_id,
+            .context_id = owned_context_id,
+            .session_key = session_key,
+            .state = .submitted,
+            .created_at = now,
+            .updated_at = now,
+            .user_text = owned_text,
+            .agent_text = empty_agent,
+        };
+
+        try self.tasks.put(self.allocator, task_id, task);
+        errdefer {
+            if (self.tasks.fetchRemove(task_id)) |removed| {
+                self.freeTask(removed.value);
+            }
+        }
+
+        return self.snapshotLocked(allocator, task);
+    }
+
+    /// Team (Phase 5): create a task for a request delegated by a peer node.
+    /// The session key is peer-qualified so the transcript records the origin
+    /// node and sender kind (`peer:<origin>:agent:<agent>:<context>`).
+    pub fn createPeerTask(
+        self: *TaskRegistry,
+        allocator: std.mem.Allocator,
+        user_text: []const u8,
+        context_id: ?[]const u8,
+        origin_node: []const u8,
+        agent: ?[]const u8,
+    ) !TaskSnapshot {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+
+        if (self.tasks.count() >= MAX_TASKS) {
+            if (!self.evictOldestTerminalLocked()) return error.TaskRegistryFull;
+        }
+
+        const id_num = self.next_id;
+        self.next_id += 1;
+
+        const task_id = try std.fmt.allocPrint(self.allocator, "task-{d}", .{id_num});
+        errdefer self.allocator.free(task_id);
+
+        const owned_context_id = if (context_id) |value|
+            try self.allocator.dupe(u8, value)
+        else
+            try std.fmt.allocPrint(self.allocator, "ctx-{d}", .{id_num});
+        errdefer self.allocator.free(owned_context_id);
+
+        const agent_id = if (agent) |a| if (a.len > 0) a else "main" else "main";
+        const session_key = try std.fmt.allocPrint(self.allocator, "peer:{s}:agent:{s}:{s}", .{ origin_node, agent_id, owned_context_id });
         errdefer self.allocator.free(session_key);
 
         const owned_text = try self.allocator.dupe(u8, user_text);
@@ -387,6 +455,12 @@ pub const A2aResponse = struct {
 /// vision_capable: probe result from SessionManager.probeVision(); null = not confirmed.
 /// Operators may still force advertising via cfg.a2a.multi_modal when needed.
 pub fn handleAgentCard(allocator: std.mem.Allocator, cfg: *const Config, vision_capable: ?bool) A2aResponse {
+    const node_id: ?[]const u8 = if (comptime team_enabled) cfg.server.node_id else null;
+    return handleAgentCardWithNode(allocator, cfg, vision_capable, node_id);
+}
+
+/// Build the A2A agent card, optionally advertising the node id (team mode).
+pub fn handleAgentCardWithNode(allocator: std.mem.Allocator, cfg: *const Config, vision_capable: ?bool, node_id: ?[]const u8) A2aResponse {
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buf.deinit(allocator);
 
@@ -421,6 +495,15 @@ pub fn handleAgentCard(allocator: std.mem.Allocator, cfg: *const Config, vision_
         w.writeAll("https://github.com/nullclaw/nullclaw") catch return errorResponse();
     }
     w.writeAll("\"}") catch return errorResponse();
+    if (comptime team_enabled) {
+        if (node_id) |nid| {
+            if (nid.len > 0) {
+                w.writeAll(",\"nodeId\":\"") catch return errorResponse();
+                gateway.jsonEscapeInto(w, nid) catch return errorResponse();
+                w.writeAll("\"") catch return errorResponse();
+            }
+        }
+    }
     const effective_multi_modal = cfg.a2a.multi_modal or vision_capable == true;
     if (effective_multi_modal) {
         w.writeAll(",\"capabilities\":{\"streaming\":true,\"multi_modal\":true}") catch return errorResponse();
@@ -624,9 +707,19 @@ pub fn handleStreamingRpc(
 
     const context_id = extractMessageContextId(body);
 
-    var task = registry.createTask(allocator, text, context_id) catch {
-        writeSseError(allocator, stream, request_id, -32603, "Failed to create task");
-        return;
+    var task = blk: {
+        if (comptime team_enabled) {
+            if (extractMessageMetadataStringField(body, "origin_node")) |origin_node| {
+                break :blk registry.createPeerTask(allocator, text, context_id, origin_node, extractMessageMetadataStringField(body, "agent")) catch {
+                    writeSseError(allocator, stream, request_id, -32603, "Failed to create task");
+                    return;
+                };
+            }
+        }
+        break :blk registry.createTask(allocator, text, context_id) catch {
+            writeSseError(allocator, stream, request_id, -32603, "Failed to create task");
+            return;
+        };
     };
     defer task.deinit(allocator);
 
@@ -791,10 +884,21 @@ fn handleSendMessage(
         return .{ .body = err_body };
     }
 
-    var task = registry.createTask(allocator, text, context_id) catch {
-        const err_body = buildJsonRpcError(allocator, request_id, -32603, "Failed to create task") catch
-            return errorResponse();
-        return .{ .body = err_body };
+    var task = blk: {
+        if (comptime team_enabled) {
+            if (extractMessageMetadataStringField(body, "origin_node")) |origin_node| {
+                break :blk registry.createPeerTask(allocator, text, context_id, origin_node, extractMessageMetadataStringField(body, "agent")) catch {
+                    const err_body = buildJsonRpcError(allocator, request_id, -32603, "Failed to create task") catch
+                        return errorResponse();
+                    return .{ .body = err_body };
+                };
+            }
+        }
+        break :blk registry.createTask(allocator, text, context_id) catch {
+            const err_body = buildJsonRpcError(allocator, request_id, -32603, "Failed to create task") catch
+                return errorResponse();
+            return .{ .body = err_body };
+        };
     };
     defer task.deinit(allocator);
 
@@ -1444,6 +1548,14 @@ fn extractMessageContextId(body: []const u8) ?[]const u8 {
     const params = extractParamsObject(body) orelse return null;
     const message = extractObjectObjectField(params, "message") orelse return null;
     return extractObjectStringField(message, "contextId");
+}
+
+/// Team (Phase 5): read a string field from params.message.metadata.
+fn extractMessageMetadataStringField(body: []const u8, key: []const u8) ?[]const u8 {
+    const params = extractParamsObject(body) orelse return null;
+    const message = extractObjectObjectField(params, "message") orelse return null;
+    const metadata = extractObjectObjectField(message, "metadata") orelse return null;
+    return extractObjectStringField(metadata, key);
 }
 
 fn extractJsonRpcMethod(body: []const u8) ?[]const u8 {
