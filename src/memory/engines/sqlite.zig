@@ -1255,9 +1255,8 @@ pub const SqliteMemory = struct {
         _ = c.sqlite3_bind_text(stmt, 1, session_id.ptr, @intCast(session_id.len), SQLITE_STATIC);
         _ = c.sqlite3_bind_text(stmt, 2, key.ptr, @intCast(key.len), SQLITE_STATIC);
         if (c.sqlite3_step(stmt) != c.SQLITE_ROW) return null;
-        const value = try colTextDup(allocator, stmt, 0);
-        if (value) |v| return try allocator.dupe(u8, v);
-        return null;
+        const value = (try colTextDup(allocator, stmt, 0)) orelse return null;
+        return @constCast(value);
     }
 
     pub fn saveTask(self: *Self, task: root.SessionTask) !void {
@@ -3014,6 +3013,7 @@ test "sqlite: migration from messages-only schema is idempotent" {
         std_compat.fs.deleteFileAbsolute(path) catch {};
         var wal_buf: [512]u8 = undefined;
         if (std.fmt.bufPrint(&wal_buf, "{s}-wal", .{path})) |wal| std_compat.fs.deleteFileAbsolute(wal) catch {} else |_| {}
+        allocator.free(path);
     }
 
     var raw_db: ?*c.sqlite3 = null;
