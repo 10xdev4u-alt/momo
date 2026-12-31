@@ -1367,7 +1367,7 @@ fn processInboundMessage(
         defer channels_mod.max.setInteractiveOwnerContext(null);
     }
 
-    var web_ui_ctx: WebUiSinkCtx = .{};
+    var web_ui_ctx: WebUiSinkCtx = undefined;
     var web_ui_active: bool = false;
     if (comptime web_ui_events_available) {
         if (outbound_channel) |channel| {
