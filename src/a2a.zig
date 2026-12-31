@@ -455,8 +455,13 @@ pub const A2aResponse = struct {
 /// vision_capable: probe result from SessionManager.probeVision(); null = not confirmed.
 /// Operators may still force advertising via cfg.a2a.multi_modal when needed.
 pub fn handleAgentCard(allocator: std.mem.Allocator, cfg: *const Config, vision_capable: ?bool) A2aResponse {
-    const node_id: ?[]const u8 = if (comptime team_enabled) cfg.server.node_id else null;
-    return handleAgentCardWithNode(allocator, cfg, vision_capable, node_id);
+    if (comptime team_enabled) {
+        const team = @import("team.zig");
+        var tc = team.loadTeamConfig(allocator, cfg) catch team.TeamConfig{};
+        defer tc.deinit(allocator);
+        return handleAgentCardWithNode(allocator, cfg, vision_capable, tc.server.node_id);
+    }
+    return handleAgentCardWithNode(allocator, cfg, vision_capable, null);
 }
 
 /// Build the A2A agent card, optionally advertising the node id (team mode).
