@@ -223,7 +223,7 @@ pub const ToolCatalog = struct {
 /// 30+ existing tool modules untouched while giving the discovery layer and the
 /// prompt namespace section a stable grouping.
 pub fn catalogForTool(name: []const u8) ToolCatalog {
-    if (comptime @import("../config_types.zig").TEAM_ENABLED) {
+    if (comptime @import("../team.zig").enabled) {
         if (std.mem.eql(u8, name, "delegate_to_peer")) {
             return .{ .namespace = "agents", .direct = false };
         }
@@ -524,8 +524,8 @@ pub fn allTools(
         backend_name: []const u8 = "hybrid",
         sandbox_backend: ConfigSandboxBackend = .auto,
         sandbox_enabled: bool = true,
-        team_config: if (@import("../config_types.zig").TEAM_ENABLED) ?*const @import("../config.zig").Config else void = if (@import("../config_types.zig").TEAM_ENABLED) null else {},
-        team_store: if (@import("../config_types.zig").TEAM_ENABLED) ?@import("../memory/root.zig").SessionStore else void = if (@import("../config_types.zig").TEAM_ENABLED) null else {},
+        team_config: if (@import("../team.zig").enabled) ?*const @import("../config.zig").Config else void = if (@import("../team.zig").enabled) null else {},
+        team_store: if (@import("../team.zig").enabled) ?@import("../memory/root.zig").SessionStore else void = if (@import("../team.zig").enabled) null else {},
     },
 ) ![]Tool {
     var list: std.ArrayList(Tool) = .empty;
@@ -694,13 +694,15 @@ pub fn allTools(
     };
     try list.append(allocator, dlt.tool());
 
-    if (comptime @import("../config_types.zig").TEAM_ENABLED) {
-        const dpt = try allocator.create(delegate_to_peer.DelegateToPeerTool);
-        dpt.* = .{
-            .config = opts.team_config,
-            .store = opts.team_store,
-        };
-        try list.append(allocator, dpt.tool());
+    if (comptime @import("../team.zig").enabled) {
+        if (opts.team_config != null) {
+            const dpt = try allocator.create(delegate_to_peer.DelegateToPeerTool);
+            dpt.* = .{
+                .config = opts.team_config,
+                .store = opts.team_store,
+            };
+            try list.append(allocator, dpt.tool());
+        }
     }
 
     const scht = try allocator.create(schedule.ScheduleTool);

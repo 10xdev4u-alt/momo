@@ -2039,29 +2039,6 @@ pub const SessionConfig = struct {
     max_concurrent_tasks: u32 = 4,
 };
 
-// ── Team / multi-node config (Phase 5) ──────────────────────────
-
-/// Compile-time gate for all team-of-agents code. Enabled by `-Denable_team=true`
-/// for release builds and always in tests; when false the code is eliminated.
-pub const TEAM_ENABLED = @import("build_options").enable_team or @import("builtin").is_test;
-
-/// One peer node in the team registry.
-pub const PeerConfig = struct {
-    id: []const u8,
-    url: []const u8,
-    token: ?[]const u8 = null,
-    /// Optional list of named agents this peer exposes; empty means any agent.
-    agents: []const []const u8 = &.{},
-};
-
-/// Per-node identity overrides (server.node_id / name / base_url / team_id).
-pub const ServerConfig = struct {
-    node_id: ?[]const u8 = null,
-    name: ?[]const u8 = null,
-    base_url: ?[]const u8 = null,
-    team_id: ?[]const u8 = null,
-};
-
 // Regression: the default Docker runtime must not point at an unsupported Alpine branch.
 test "DockerRuntimeConfig defaults to supported pinned image" {
     const cfg = DockerRuntimeConfig{};

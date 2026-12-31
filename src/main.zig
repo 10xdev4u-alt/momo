@@ -214,7 +214,7 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
-    if (comptime yc.config.config_types.TEAM_ENABLED) {
+    if (comptime yc.team.enabled) {
         if (std.mem.eql(u8, args[1], "team")) {
             try runTeamCommand(allocator, args[2..]);
             return;
@@ -6244,7 +6244,9 @@ fn runTeamCommand(allocator: std.mem.Allocator, sub_args: []const []const u8) !v
         defer ctx.deinit();
         const node_id = try yc.team.resolveNodeId(allocator, &ctx.cfg, ctx.session_store);
         defer allocator.free(node_id);
-        const report = yc.team.delegateToPeer(allocator, ctx.cfg.peers, node_id, peer, agent, session, p, context) catch |err| {
+        var team_cfg = yc.team.loadTeamConfig(allocator, &ctx.cfg) catch yc.team.TeamConfig{};
+        defer team_cfg.deinit(allocator);
+        const report = yc.team.delegateToPeer(allocator, team_cfg.peers, node_id, peer, agent, session, p, context) catch |err| {
             std.debug.print("Delegation failed: {s}\n", .{@errorName(err)});
             std_compat.process.exit(1);
         };

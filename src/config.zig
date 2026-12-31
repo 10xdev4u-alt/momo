@@ -264,9 +264,6 @@ pub const Config = struct {
     security: SecurityConfig = .{},
     tools: ToolsConfig = .{},
     session: SessionConfig = .{},
-    /// Team / multi-node settings (compiled out unless `-Denable_team`).
-    server: if (config_types.TEAM_ENABLED) config_types.ServerConfig else void = if (config_types.TEAM_ENABLED) .{} else {},
-    peers: if (config_types.TEAM_ENABLED) []const config_types.PeerConfig else void = if (config_types.TEAM_ENABLED) &.{} else {},
 
     // Convenience aliases for backward-compat flat access used by other modules.
     // These are set during load() to mirror nested values.
@@ -533,25 +530,7 @@ pub const Config = struct {
         // Sync flat fields from nested structs
         cfg.syncFlatFields();
 
-        // Team: a configured team_id shares the team memory namespace across
-        // nodes (same Postgres/Redis instance_id → same key space).
-        if (comptime config_types.TEAM_ENABLED) applyTeamMemoryNamespace(&cfg);
-
         return cfg;
-    }
-
-    /// Team (Phase 5): map `server.team_id` onto the memory engine's
-    /// `instance_id` namespace when the config left it unset. Postgres filters
-    /// and Redis keys both include `instance_id`, so every node in the team
-    /// reads and writes the same shared knowledge space.
-    pub fn applyTeamMemoryNamespace(cfg: *Config) void {
-        if (comptime config_types.TEAM_ENABLED) {
-            if (cfg.server.team_id) |team_id| {
-                if (team_id.len > 0 and cfg.memory.instance_id.len == 0) {
-                    cfg.memory.instance_id = std.fmt.allocPrint(cfg.allocator, "team:{s}", .{team_id}) catch "";
-                }
-            }
-        }
     }
 
     /// Free all memory owned by this config (arena + heap pointer).
@@ -8306,43 +8285,4 @@ test "Config parseJson rejects truncated JSON" {
     };
     const result = cfg.parseJson(malformed_json);
     try std.testing.expect(std.meta.isError(result));
-}
-
-test "team: server.team_id shares memory namespace via instance_id" {
-    if (comptime !config_types.TEAM_ENABLED) return error.SkipZigTest;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var cfg = Config{
-        .workspace_dir = "/tmp/yc",
-        .config_path = "/tmp/yc/config.json",
-        .allocator = arena.allocator(),
-    };
-    cfg.server.team_id = "blue";
-    Config.applyTeamMemoryNamespace(&cfg);
-    try std.testing.expectEqualStrings("team:blue", cfg.memory.instance_id);
-
-    cfg.memory.instance_id = "custom-namespace";
-    Config.applyTeamMemoryNamespace(&cfg);
-    try std.testing.expectEqualStrings("custom-namespace", cfg.memory.instance_id);
-}
-
-test "team: peers config parses id, url, token and agents" {
-    if (comptime !config_types.TEAM_ENABLED) return error.SkipZigTest;
-    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena.deinit();
-    var cfg = Config{
-        .workspace_dir = "/tmp/yc",
-        .config_path = "/tmp/yc/config.json",
-        .allocator = arena.allocator(),
-    };
-    try cfg.parseJson(
-        \\{"server":{"node_id":"node-a","team_id":"team-1"},"peers":[{"id":"b","url":"http://127.0.0.1:9001","token":"secret","agents":["coder","writer"]}]}
-    );
-    try std.testing.expectEqualStrings("node-a", cfg.server.node_id.?);
-    try std.testing.expectEqualStrings("team-1", cfg.server.team_id.?);
-    try std.testing.expectEqual(@as(usize, 1), cfg.peers.len);
-    try std.testing.expectEqualStrings("b", cfg.peers[0].id);
-    try std.testing.expectEqualStrings("http://127.0.0.1:9001", cfg.peers[0].url);
-    try std.testing.expectEqual(@as(usize, 2), cfg.peers[0].agents.len);
-    try std.testing.expectEqualStrings("coder", cfg.peers[0].agents[0]);
 }

@@ -199,7 +199,7 @@ fn restorePersistedSessionState(session: *Session, entries: []const memory_mod.M
 }
 
 fn sessionAgentId(session_key: []const u8) ?[]const u8 {
-    if (comptime @import("config_types.zig").TEAM_ENABLED) {
+    if (comptime @import("team.zig").enabled) {
         // Team (Phase 5): peer:<node>:agent:<agent>:<session>
         if (std.mem.startsWith(u8, session_key, "peer:")) {
             const marker = ":agent:";
@@ -1360,8 +1360,8 @@ pub const SessionManager = struct {
             .bootstrap_provider = bootstrap_provider,
             .backend_name = self.config.memory.backend,
             .sandbox_backend = self.config.security.sandbox.backend,
-            .team_config = if (comptime @import("config_types.zig").TEAM_ENABLED) self.config else {},
-            .team_store = if (comptime @import("config_types.zig").TEAM_ENABLED) session_store else {},
+            .team_config = if (comptime @import("team.zig").enabled) self.config else {},
+            .team_store = if (comptime @import("team.zig").enabled) session_store else {},
             .sandbox_enabled = self.config.sandboxEnabled(),
         }) catch &.{};
         // Per-agent tool allowlist + always groups (W7): a profile configured

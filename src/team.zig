@@ -12,17 +12,149 @@ const std = @import("std");
 const std_compat = @import("compat");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
-const config_types = @import("config_types.zig");
 const memory_mod = @import("memory/root.zig");
 const http_util = @import("http_util.zig");
+const config_mod = @import("config.zig");
 
-pub const enabled = config_types.TEAM_ENABLED;
+pub const enabled = build_options.enable_team or builtin.is_test;
 pub const SESSION_FORMAT = "momo.session.v1";
 pub const NODE_DOC_SESSION = "__team_node__";
 pub const NODE_DOC_KEY = "identity";
 
+// ── Team config (kept out of Config so the flags-off build stays untouched) ──
+
+pub const PeerConfig = struct {
+    id: []const u8,
+    url: []const u8,
+    token: ?[]const u8 = null,
+    agents: []const []const u8 = &.{},
+};
+
+pub const ServerConfig = struct {
+    node_id: ?[]const u8 = null,
+    name: ?[]const u8 = null,
+    base_url: ?[]const u8 = null,
+    team_id: ?[]const u8 = null,
+};
+
+pub const TeamConfig = struct {
+    server: ServerConfig = .{},
+    peers: []const PeerConfig = &.{},
+
+    pub fn deinit(self: *const TeamConfig, allocator: std.mem.Allocator) void {
+        if (self.server.node_id) |v| allocator.free(v);
+        if (self.server.name) |v| allocator.free(v);
+        if (self.server.base_url) |v| allocator.free(v);
+        if (self.server.team_id) |v| allocator.free(v);
+        for (self.peers) |p| {
+            allocator.free(p.id);
+            allocator.free(p.url);
+            if (p.token) |t| allocator.free(t);
+            for (p.agents) |a| allocator.free(a);
+            if (p.agents.len > 0) allocator.free(p.agents);
+        }
+        if (self.peers.len > 0) allocator.free(self.peers);
+    }
+};
+
+/// Parse the `server` and `peers` sections of a config.json payload.
+pub fn parseTeamConfigJson(allocator: std.mem.Allocator, content: []const u8) !TeamConfig {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, content, .{}) catch return error.InvalidConfig;
+    defer parsed.deinit();
+    if (parsed.value != .object) return error.InvalidConfig;
+    const root_obj = parsed.value.object;
+
+    var out = TeamConfig{};
+    errdefer out.deinit(allocator);
+
+    if (root_obj.get("server")) |sv| {
+        if (sv == .object) {
+            const o = sv.object;
+            if (o.get("node_id")) |v| if (v == .string and v.string.len > 0) {
+                out.server.node_id = try allocator.dupe(u8, v.string);
+            };
+            if (o.get("name")) |v| if (v == .string and v.string.len > 0) {
+                out.server.name = try allocator.dupe(u8, v.string);
+            };
+            if (o.get("base_url")) |v| if (v == .string and v.string.len > 0) {
+                out.server.base_url = try allocator.dupe(u8, v.string);
+            };
+            if (o.get("team_id")) |v| if (v == .string and v.string.len > 0) {
+                out.server.team_id = try allocator.dupe(u8, v.string);
+            };
+        }
+    }
+
+    if (root_obj.get("peers")) |pv| {
+        if (pv == .array) {
+            var list: std.ArrayListUnmanaged(PeerConfig) = .empty;
+            errdefer {
+                for (list.items) |p| {
+                    allocator.free(p.id);
+                    allocator.free(p.url);
+                    if (p.token) |t| allocator.free(t);
+                    for (p.agents) |a| allocator.free(a);
+                    if (p.agents.len > 0) allocator.free(p.agents);
+                }
+                list.deinit(allocator);
+            }
+            for (pv.array.items) |item| {
+                if (item != .object) continue;
+                const id_val = item.object.get("id") orelse continue;
+                const url_val = item.object.get("url") orelse continue;
+                if (id_val != .string or url_val != .string) continue;
+                if (id_val.string.len == 0 or url_val.string.len == 0) continue;
+                var peer = PeerConfig{
+                    .id = try allocator.dupe(u8, id_val.string),
+                    .url = try allocator.dupe(u8, url_val.string),
+                };
+                if (item.object.get("token")) |tv| {
+                    if (tv == .string and tv.string.len > 0) peer.token = try allocator.dupe(u8, tv.string);
+                }
+                if (item.object.get("agents")) |av| {
+                    if (av == .array) {
+                        var agents: std.ArrayListUnmanaged([]const u8) = .empty;
+                        errdefer {
+                            for (agents.items) |a| allocator.free(a);
+                            agents.deinit(allocator);
+                        }
+                        for (av.array.items) |a| {
+                            if (a == .string) try agents.append(allocator, try allocator.dupe(u8, a.string));
+                        }
+                        peer.agents = try agents.toOwnedSlice(allocator);
+                    }
+                }
+                try list.append(allocator, peer);
+            }
+            out.peers = try list.toOwnedSlice(allocator);
+        }
+    }
+    return out;
+}
+
+/// Load the `server` / `peers` sections from the configured config.json.
+pub fn loadTeamConfig(allocator: std.mem.Allocator, cfg: *const config_mod.Config) !TeamConfig {
+    const file = std_compat.fs.openFileAbsolute(cfg.config_path, .{}) catch return TeamConfig{};
+    defer file.close();
+    const content = file.readToEndAlloc(allocator, 1024 * 1024) catch return TeamConfig{};
+    defer allocator.free(content);
+    return parseTeamConfigJson(allocator, content);
+}
+
 fn jsonString(allocator: std.mem.Allocator, s: []const u8) ![]u8 {
     return std.json.Stringify.valueAlloc(allocator, s, .{});
+}
+
+fn appendJ(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), value: []const u8) !void {
+    const q = try jsonString(allocator, value);
+    defer allocator.free(q);
+    try buf.appendSlice(allocator, q);
+}
+
+fn appendSeq(allocator: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), seq: anytype) !void {
+    var tmp: [24]u8 = undefined;
+    const text = std.fmt.bufPrint(&tmp, "{d}", .{seq}) catch return error.OutOfMemory;
+    try buf.appendSlice(allocator, text);
 }
 
 /// Mint a UUIDv7-shaped id (48-bit unix ms + random bits), lowercase hex.
@@ -83,8 +215,14 @@ fn persistNodeId(allocator: std.mem.Allocator, store: ?memory_mod.SessionStore, 
 }
 
 /// Resolve this node's identity: config override → persisted id → freshly minted id.
-pub fn loadOrCreateNodeIdentity(allocator: std.mem.Allocator, cfg: *const @import("config.zig").Config, store: ?memory_mod.SessionStore) !NodeIdentity {
-    const node_id = if (cfg.server.node_id) |configured|
+pub fn loadOrCreateNodeIdentity(allocator: std.mem.Allocator, cfg: *const config_mod.Config, store: ?memory_mod.SessionStore) !NodeIdentity {
+    var tc = try loadTeamConfig(allocator, cfg);
+    defer tc.deinit(allocator);
+    return loadOrCreateNodeIdentityWithServer(allocator, cfg, tc.server, store);
+}
+
+pub fn loadOrCreateNodeIdentityWithServer(allocator: std.mem.Allocator, cfg: *const config_mod.Config, server: ServerConfig, store: ?memory_mod.SessionStore) !NodeIdentity {
+    const node_id = if (server.node_id) |configured|
         if (configured.len > 0) try allocator.dupe(u8, configured) else null
     else
         null;
@@ -96,11 +234,11 @@ pub fn loadOrCreateNodeIdentity(allocator: std.mem.Allocator, cfg: *const @impor
     };
     errdefer allocator.free(resolved_id);
 
-    const name = try allocator.dupe(u8, cfg.server.name orelse cfg.a2a.name);
+    const name = try allocator.dupe(u8, server.name orelse cfg.a2a.name);
     errdefer allocator.free(name);
-    const base_url = try allocator.dupe(u8, cfg.server.base_url orelse cfg.a2a.url);
+    const base_url = try allocator.dupe(u8, server.base_url orelse cfg.a2a.url);
     errdefer allocator.free(base_url);
-    const team_id: ?[]const u8 = if (cfg.server.team_id) |t|
+    const team_id: ?[]const u8 = if (server.team_id) |t|
         if (t.len > 0) try allocator.dupe(u8, t) else null
     else
         null;
@@ -114,8 +252,10 @@ pub fn loadOrCreateNodeIdentity(allocator: std.mem.Allocator, cfg: *const @impor
 }
 
 /// Resolve just the node id (delegation metadata needs it per runtime).
-pub fn resolveNodeId(allocator: std.mem.Allocator, cfg: *const @import("config.zig").Config, store: ?memory_mod.SessionStore) ![]u8 {
-    if (cfg.server.node_id) |configured| {
+pub fn resolveNodeId(allocator: std.mem.Allocator, cfg: *const config_mod.Config, store: ?memory_mod.SessionStore) ![]u8 {
+    var tc = try loadTeamConfig(allocator, cfg);
+    defer tc.deinit(allocator);
+    if (tc.server.node_id) |configured| {
         if (configured.len > 0) return allocator.dupe(u8, configured);
     }
     if (storedNodeId(allocator, store)) |persisted| return persisted;
@@ -124,36 +264,36 @@ pub fn resolveNodeId(allocator: std.mem.Allocator, cfg: *const @import("config.z
     return minted;
 }
 
-pub fn nodeJson(allocator: std.mem.Allocator, cfg: *const @import("config.zig").Config, identity: NodeIdentity) ![]u8 {
+pub fn nodeJson(allocator: std.mem.Allocator, cfg: *const config_mod.Config, identity: NodeIdentity) ![]u8 {
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buf.deinit(allocator);
 
     try buf.appendSlice(allocator, "{\"node_id\":");
-    try buf.appendSlice(allocator, try jsonString(allocator, identity.node_id));
+    try appendJ(allocator, &buf, identity.node_id);
     try buf.appendSlice(allocator, ",\"name\":");
-    try buf.appendSlice(allocator, try jsonString(allocator, identity.name));
+    try appendJ(allocator, &buf, identity.name);
     try buf.appendSlice(allocator, ",\"base_url\":");
-    try buf.appendSlice(allocator, try jsonString(allocator, identity.base_url));
+    try appendJ(allocator, &buf, identity.base_url);
     if (identity.team_id) |tid| {
         try buf.appendSlice(allocator, ",\"team_id\":");
-        try buf.appendSlice(allocator, try jsonString(allocator, tid));
+        try appendJ(allocator, &buf, tid);
     }
 
     // Capabilities: agents, models, channels.
     try buf.appendSlice(allocator, ",\"capabilities\":{\"agents\":[\"main\"");
     for (cfg.agents) |a| {
         try buf.appendSlice(allocator, ",");
-        try buf.appendSlice(allocator, try jsonString(allocator, a.name));
+        try appendJ(allocator, &buf, a.name);
     }
     try buf.appendSlice(allocator, "],\"models\":[");
     var first_model = true;
     if (cfg.default_model) |m| {
-        try buf.appendSlice(allocator, try jsonString(allocator, m));
+        try appendJ(allocator, &buf, m);
         first_model = false;
     }
     for (cfg.agents) |a| {
         if (!first_model) try buf.appendSlice(allocator, ",");
-        try buf.appendSlice(allocator, try jsonString(allocator, a.model));
+        try appendJ(allocator, &buf, a.model);
         first_model = false;
     }
     try buf.appendSlice(allocator, "],\"channels\":[");
@@ -195,22 +335,24 @@ pub fn nodeJson(allocator: std.mem.Allocator, cfg: *const @import("config.zig").
     return buf.toOwnedSlice(allocator);
 }
 
-pub fn peersJson(allocator: std.mem.Allocator, cfg: *const @import("config.zig").Config) ![]u8 {
+pub fn peersJson(allocator: std.mem.Allocator, cfg: *const config_mod.Config) ![]u8 {
+    var tc = try loadTeamConfig(allocator, cfg);
+    defer tc.deinit(allocator);
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buf.deinit(allocator);
     try buf.appendSlice(allocator, "{\"peers\":[");
-    for (cfg.peers, 0..) |p, i| {
+    for (tc.peers, 0..) |p, i| {
         if (i > 0) try buf.appendSlice(allocator, ",");
         try buf.appendSlice(allocator, "{\"id\":");
-        try buf.appendSlice(allocator, try jsonString(allocator, p.id));
+        try appendJ(allocator, &buf, p.id);
         try buf.appendSlice(allocator, ",\"url\":");
-        try buf.appendSlice(allocator, try jsonString(allocator, p.url));
+        try appendJ(allocator, &buf, p.url);
         try buf.appendSlice(allocator, ",\"has_token\":");
         try buf.appendSlice(allocator, if (p.token != null and p.token.?.len > 0) "true" else "false");
         try buf.appendSlice(allocator, ",\"agents\":[");
         for (p.agents, 0..) |a, ai| {
             if (ai > 0) try buf.appendSlice(allocator, ",");
-            try buf.appendSlice(allocator, try jsonString(allocator, a));
+            try appendJ(allocator, &buf, a);
         }
         try buf.appendSlice(allocator, "]}");
     }
@@ -271,22 +413,22 @@ pub fn exportSessionJson(allocator: std.mem.Allocator, store: memory_mod.Session
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buf.deinit(allocator);
     try buf.appendSlice(allocator, "{\"format\":");
-    try buf.appendSlice(allocator, try jsonString(allocator, SESSION_FORMAT));
+    try appendJ(allocator, &buf, SESSION_FORMAT);
     try buf.appendSlice(allocator, ",\"exported_by_node\":");
-    try buf.appendSlice(allocator, try jsonString(allocator, exporter_node_id));
+    try appendJ(allocator, &buf, exporter_node_id);
     try buf.appendSlice(allocator, ",\"session_key\":");
-    try buf.appendSlice(allocator, try jsonString(allocator, session_key));
+    try appendJ(allocator, &buf, session_key);
     try buf.appendSlice(allocator, ",\"entries\":[");
     for (entries, 0..) |e, i| {
         if (i > 0) try buf.appendSlice(allocator, ",");
         try buf.appendSlice(allocator, "{\"id\":");
-        try buf.appendSlice(allocator, try jsonString(allocator, e.id));
+        try appendJ(allocator, &buf, e.id);
         try buf.appendSlice(allocator, ",\"seq\":");
-        try buf.appendSlice(allocator, try std.fmt.allocPrint(allocator, "{d}", .{e.seq}));
+        try appendSeq(allocator, &buf, e.seq);
         try buf.appendSlice(allocator, ",\"kind\":");
-        try buf.appendSlice(allocator, try jsonString(allocator, e.kind));
+        try appendJ(allocator, &buf, e.kind);
         try buf.appendSlice(allocator, ",\"origin_node_id\":");
-        try buf.appendSlice(allocator, try jsonString(allocator, e.origin_node_id));
+        try appendJ(allocator, &buf, e.origin_node_id);
         try buf.appendSlice(allocator, ",\"sender\":");
         if (e.sender_json) |s| {
             // Embed the sender descriptor as a JSON value.
@@ -297,7 +439,7 @@ pub fn exportSessionJson(allocator: std.mem.Allocator, store: memory_mod.Session
         try buf.appendSlice(allocator, ",\"data\":");
         try buf.appendSlice(allocator, e.data_json);
         try buf.appendSlice(allocator, ",\"created_at\":");
-        try buf.appendSlice(allocator, try jsonString(allocator, e.created_at));
+        try appendJ(allocator, &buf, e.created_at);
         try buf.appendSlice(allocator, "}");
     }
     try buf.appendSlice(allocator, "]}");
@@ -344,23 +486,23 @@ pub fn normalizePortableEntries(allocator: std.mem.Allocator, portable_json: []c
 
         if (i > 0) try buf.appendSlice(allocator, ",");
         try buf.appendSlice(allocator, "{\"id\":");
-        try buf.appendSlice(allocator, try jsonString(allocator, id_v.string));
+        try appendJ(allocator, &buf, id_v.string);
         try buf.appendSlice(allocator, ",\"seq\":");
-        try buf.appendSlice(allocator, try std.fmt.allocPrint(allocator, "{d}", .{seq}));
+        try appendSeq(allocator, &buf, seq);
         try buf.appendSlice(allocator, ",\"kind\":");
-        try buf.appendSlice(allocator, try jsonString(allocator, kind_v.string));
+        try appendJ(allocator, &buf, kind_v.string);
         try buf.appendSlice(allocator, ",\"origin_node_id\":");
-        try buf.appendSlice(allocator, try jsonString(allocator, origin_str));
+        try appendJ(allocator, &buf, origin_str);
         try buf.appendSlice(allocator, ",\"sender_json\":");
         if (sender_str) |s| {
-            try buf.appendSlice(allocator, try jsonString(allocator, s));
+            try appendJ(allocator, &buf, s);
         } else {
             try buf.appendSlice(allocator, "null");
         }
         try buf.appendSlice(allocator, ",\"data_json\":");
-        try buf.appendSlice(allocator, try jsonString(allocator, data_str));
+        try appendJ(allocator, &buf, data_str);
         try buf.appendSlice(allocator, ",\"created_at\":");
-        try buf.appendSlice(allocator, try jsonString(allocator, created_str));
+        try appendJ(allocator, &buf, created_str);
         try buf.appendSlice(allocator, "}");
     }
     try buf.appendSlice(allocator, "]");
@@ -383,14 +525,14 @@ fn endpointUrl(allocator: std.mem.Allocator, base_url: []const u8) ![]u8 {
     return std.fmt.allocPrint(allocator, "{s}/a2a", .{trimmed});
 }
 
-pub fn findPeer(peers: []const config_types.PeerConfig, peer_id: []const u8) ?config_types.PeerConfig {
+pub fn findPeer(peers: []const PeerConfig, peer_id: []const u8) ?PeerConfig {
     for (peers) |p| {
         if (std.mem.eql(u8, p.id, peer_id)) return p;
     }
     return null;
 }
 
-fn peerAllowsAgent(peer: config_types.PeerConfig, agent: ?[]const u8) bool {
+fn peerAllowsAgent(peer: PeerConfig, agent: ?[]const u8) bool {
     const a = agent orelse return true;
     if (peer.agents.len == 0) return true;
     for (peer.agents) |allowed| {
@@ -492,7 +634,7 @@ pub fn extractTaskText(allocator: std.mem.Allocator, response_body: []const u8) 
 /// Delegate a prompt to a peer node over its A2A endpoint and return its report.
 pub fn delegateToPeer(
     allocator: std.mem.Allocator,
-    peers: []const config_types.PeerConfig,
+    peers: []const PeerConfig,
     node_id: []const u8,
     peer_id: []const u8,
     agent: ?[]const u8,
@@ -583,36 +725,49 @@ test "team: node identity is minted once and persisted" {
     defer mem.deinit();
     const store = mem.sessionStore();
 
-    var cfg = @import("config.zig").Config{
+    var cfg = config_mod.Config{
         .workspace_dir = "/tmp/team_test",
         .config_path = "/tmp/team_test/config.json",
         .allocator = allocator,
     };
-    var first = try loadOrCreateNodeIdentity(allocator, &cfg, store);
+    var first = try loadOrCreateNodeIdentityWithServer(allocator, &cfg, .{}, store);
     defer first.deinit(allocator);
     try std.testing.expect(first.node_id.len == 36);
 
-    var second = try loadOrCreateNodeIdentity(allocator, &cfg, store);
+    var second = try loadOrCreateNodeIdentityWithServer(allocator, &cfg, .{}, store);
     defer second.deinit(allocator);
     try std.testing.expectEqualStrings(first.node_id, second.node_id);
 }
 
 test "team: config node_id overrides persisted identity" {
     const allocator = std.testing.allocator;
-    var cfg = @import("config.zig").Config{
+    var cfg = config_mod.Config{
         .workspace_dir = "/tmp/team_test",
         .config_path = "/tmp/team_test/config.json",
         .allocator = allocator,
     };
-    cfg.server.node_id = "node-fixed";
-    var id = try loadOrCreateNodeIdentity(allocator, &cfg, null);
+    var id = try loadOrCreateNodeIdentityWithServer(allocator, &cfg, .{ .node_id = "node-fixed" }, null);
     defer id.deinit(allocator);
     try std.testing.expectEqualStrings("node-fixed", id.node_id);
 }
 
+test "team: config server and peers parse from config.json payload" {
+    const allocator = std.testing.allocator;
+    var tc = try parseTeamConfigJson(allocator,
+        "{\"server\":{\"node_id\":\"node-a\",\"name\":\"A\",\"base_url\":\"http://127.0.0.1:9000\",\"team_id\":\"team-1\"},\"peers\":[{\"id\":\"b\",\"url\":\"http://127.0.0.1:9001\",\"token\":\"secret\",\"agents\":[\"coder\",\"writer\"]}]}"
+    );
+    defer tc.deinit(allocator);
+    try std.testing.expectEqualStrings("node-a", tc.server.node_id.?);
+    try std.testing.expectEqualStrings("team-1", tc.server.team_id.?);
+    try std.testing.expectEqual(@as(usize, 1), tc.peers.len);
+    try std.testing.expectEqualStrings("b", tc.peers[0].id);
+    try std.testing.expectEqualStrings("secret", tc.peers[0].token.?);
+    try std.testing.expectEqual(@as(usize, 2), tc.peers[0].agents.len);
+}
+
 test "team: peer registry rejects unknown peers and disallowed agents" {
     const allocator = std.testing.allocator;
-    const peers = [_]config_types.PeerConfig{
+    const peers = [_]PeerConfig{
         .{ .id = "b", .url = "http://127.0.0.1:9", .agents = &.{"coder"} },
     };
     try std.testing.expectError(error.UnknownPeer, delegateToPeer(allocator, &peers, "a", "zzz", null, null, "hi", null));

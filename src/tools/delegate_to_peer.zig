@@ -43,10 +43,12 @@ pub const DelegateToPeerTool = struct {
 
         const resolved_node_id = team.resolveNodeId(allocator, cfg, self.store) catch null;
         defer if (resolved_node_id) |nid| allocator.free(nid);
+        var team_cfg = team.loadTeamConfig(allocator, cfg) catch team.TeamConfig{};
+        defer team_cfg.deinit(allocator);
 
         const report = team.delegateToPeer(
             allocator,
-            cfg.peers,
+            team_cfg.peers,
             resolved_node_id orelse "",
             peer,
             agent,

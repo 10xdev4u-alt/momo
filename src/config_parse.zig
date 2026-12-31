@@ -1241,53 +1241,6 @@ pub fn parseJson(self: *Config, content: []const u8) !void {
         }
     }
 
-    // Team / multi-node config (compiled out unless -Denable_team).
-    if (comptime types.TEAM_ENABLED) {
-        if (root.get("server")) |sv| {
-            if (sv == .object) {
-                const o = sv.object;
-                if (o.get("node_id")) |v| {
-                    if (v == .string and v.string.len > 0) self.server.node_id = try self.allocator.dupe(u8, v.string);
-                }
-                if (o.get("name")) |v| {
-                    if (v == .string and v.string.len > 0) self.server.name = try self.allocator.dupe(u8, v.string);
-                }
-                if (o.get("base_url")) |v| {
-                    if (v == .string and v.string.len > 0) self.server.base_url = try self.allocator.dupe(u8, v.string);
-                }
-                if (o.get("team_id")) |v| {
-                    if (v == .string and v.string.len > 0) self.server.team_id = try self.allocator.dupe(u8, v.string);
-                }
-            }
-        }
-        if (root.get("peers")) |pv| {
-            if (pv == .array) {
-                var list: std.ArrayListUnmanaged(types.PeerConfig) = .empty;
-                for (pv.array.items) |item| {
-                    if (item != .object) continue;
-                    const id_val = item.object.get("id") orelse continue;
-                    const url_val = item.object.get("url") orelse continue;
-                    if (id_val != .string or url_val != .string) continue;
-                    if (id_val.string.len == 0 or url_val.string.len == 0) continue;
-                    var peer = types.PeerConfig{
-                        .id = try self.allocator.dupe(u8, id_val.string),
-                        .url = try self.allocator.dupe(u8, url_val.string),
-                    };
-                    if (item.object.get("token")) |tv| {
-                        if (tv == .string and tv.string.len > 0) {
-                            peer.token = try decryptSecretField(self.allocator, self.config_path, tv.string);
-                        }
-                    }
-                    if (item.object.get("agents")) |av| {
-                        if (av == .array) peer.agents = try parseOwnedStringArray(self.allocator, av.array);
-                    }
-                    try list.append(self.allocator, peer);
-                }
-                self.peers = try list.toOwnedSlice(self.allocator);
-            }
-        }
-    }
-
     // Model routes
     if (root.get("model_routes")) |v| {
         if (v == .array) {

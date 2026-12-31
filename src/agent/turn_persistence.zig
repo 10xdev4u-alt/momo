@@ -5,7 +5,7 @@ const memory_mod = @import("../memory/root.zig");
 const Agent = @import("root.zig").Agent;
 const providers = @import("../providers/root.zig");
 const team_mod = @import("../team.zig");
-const team_enabled = @import("../config_types.zig").TEAM_ENABLED;
+const team_enabled = team_mod.enabled;
 
 pub const TurnPersistenceState = struct {
     history: []const Agent.OwnedMessage,
