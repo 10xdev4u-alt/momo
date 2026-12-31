@@ -570,6 +570,18 @@ pub const Agent = struct {
     /// Empty = no filtering; all tool specs are sent as-is.
     tool_filter_groups: []const config_types.ToolFilterGroup = &.{},
 
+    /// Per-agent tool groups (W7) applying to every tool (built-in and MCP).
+    agent_tool_groups: []const config_types.ToolGroupConfig = &.{},
+    /// Deferred tool discovery mode (W8): "auto" | "always" | "off".
+    tool_discovery: []const u8 = "auto",
+    tool_discovery_threshold: usize = 12,
+    /// Tools made callable at runtime through `describe_tools` (keys owned).
+    described_tools: std.StringHashMapUnmanaged(void) = .empty,
+    /// True when a tool round changed the offered tool set (next request gets a delta).
+    tool_surface_dirty: bool = false,
+    /// Names added to the offered set since the last tools delta (owned).
+    pending_tools_added: std.ArrayListUnmanaged([]u8) = .empty,
+
     /// Tool customization config (system_prompt overrides, triggers, enabled flags).
     tools_config: config_types.ToolsConfig = .{},
 
@@ -846,6 +858,8 @@ pub const Agent = struct {
             allocator.destroy(r);
         };
 
+        const profile_compaction: ?config_types.AgentCompactionOverride = if (profile) |p| p.compaction else null;
+
         return .{
             .allocator = allocator,
             .provider = provider_i,
@@ -871,7 +885,7 @@ pub const Agent = struct {
             .multimodal_unrestricted = cfg.autonomy.level == .yolo,
             .vision_disabled_models = cfg.agent.vision_disabled_models,
             .auto_disable_vision_on_error = cfg.agent.auto_disable_vision_on_error,
-            .max_tool_iterations = cfg.agent.max_tool_iterations,
+            .max_tool_iterations = if (profile) |p| p.max_turns orelse cfg.agent.max_tool_iterations else cfg.agent.max_tool_iterations,
             .max_history_messages = cfg.agent.max_history_messages,
             .parallel_tools = cfg.agent.parallel_tools,
             .max_tool_result_chars = cfg.agent.max_tool_result_chars,
@@ -887,12 +901,14 @@ pub const Agent = struct {
             .message_timeout_secs = cfg.agent.message_timeout_secs,
             .log_tool_calls = cfg.diagnostics.log_tool_calls,
             .log_llm_io = cfg.diagnostics.log_llm_io,
-            .compaction_keep_recent = cfg.agent.compaction_keep_recent,
-            .compaction_max_summary_chars = cfg.agent.compaction_max_summary_chars,
-            .compaction_max_source_chars = cfg.agent.compaction_max_source_chars,
-            .compaction_reserve_tokens = cfg.agent.compaction_reserve_tokens,
-            .compaction_keep_recent_tokens = cfg.agent.compaction_keep_recent_tokens,
-            .compaction_model = if (cfg.agent.compaction_model.len > 0) cfg.agent.compaction_model else null,
+            .compaction_keep_recent = if (profile_compaction) |c| c.keep_recent orelse cfg.agent.compaction_keep_recent else cfg.agent.compaction_keep_recent,
+            .compaction_max_summary_chars = if (profile_compaction) |c| c.max_summary_chars orelse cfg.agent.compaction_max_summary_chars else cfg.agent.compaction_max_summary_chars,
+            .compaction_max_source_chars = if (profile_compaction) |c| c.max_source_chars orelse cfg.agent.compaction_max_source_chars else cfg.agent.compaction_max_source_chars,
+            .compaction_reserve_tokens = if (profile_compaction) |c| c.reserve_tokens orelse cfg.agent.compaction_reserve_tokens else cfg.agent.compaction_reserve_tokens,
+            .compaction_keep_recent_tokens = if (profile_compaction) |c| c.keep_recent_tokens orelse cfg.agent.compaction_keep_recent_tokens else cfg.agent.compaction_keep_recent_tokens,
+            .compaction_model = if (profile_compaction) |c|
+                (c.model orelse if (cfg.agent.compaction_model.len > 0) cfg.agent.compaction_model else null)
+            else if (cfg.agent.compaction_model.len > 0) cfg.agent.compaction_model else null,
             .memory_recall_injection = cfg.memory.recall_injection,
             .memory_recall_max_chars = cfg.memory.recall_max_chars,
             .history_tools_enabled = cfg.agent.history_tools,
@@ -900,6 +916,9 @@ pub const Agent = struct {
             .queue_mode = cfg.agent.default_queue_mode,
             .tools_config = cfg.tools,
             .tool_filter_groups = cfg.agent.tool_filter_groups,
+            .agent_tool_groups = if (profile) |p| p.tool_groups else &.{},
+            .tool_discovery = cfg.agent.tool_discovery,
+            .tool_discovery_threshold = cfg.agent.tool_discovery_threshold,
             .default_exec_security = resolved_exec_security,
             .exec_security = resolved_exec_security,
             .default_exec_ask = resolved_exec_ask,
@@ -928,6 +947,13 @@ pub const Agent = struct {
             if (self.provider_session_id) |id| self.allocator.free(id);
         }
         if (self.shown_sections) |*map| map.deinit();
+        {
+            var described_it = self.described_tools.keyIterator();
+            while (described_it.next()) |key| self.allocator.free(key.*);
+            self.described_tools.deinit(self.allocator);
+        }
+        for (self.pending_tools_added.items) |name| self.allocator.free(name);
+        self.pending_tools_added.deinit(self.allocator);
         if (self.last_route_trace) |trace| self.allocator.free(trace);
         if (self.exec_node_id_owned and self.exec_node_id != null) self.allocator.free(self.exec_node_id.?);
         if (self.tts_provider_owned and self.tts_provider != null) self.allocator.free(self.tts_provider.?);
@@ -2209,17 +2235,57 @@ pub const Agent = struct {
         return prioritized;
     }
 
+    /// Whether deferred tool discovery is active for this agent (W8).
+    fn deferredDiscoveryActive(self: *const Agent) bool {
+        if (std.mem.eql(u8, self.tool_discovery, "off")) return false;
+        if (std.mem.eql(u8, self.tool_discovery, "always")) return true;
+        return self.tool_specs.len > self.tool_discovery_threshold;
+    }
+
+    /// True when a tool may be offered to the model: always in eager mode, or
+    /// for direct/discovered tools when deferred discovery is active.
+    pub fn isToolOffered(self: *const Agent, name: []const u8) bool {
+        if (!self.deferredDiscoveryActive()) return true;
+        if (self.described_tools.contains(name)) return true;
+        return tools_mod.catalogForTool(name).direct;
+    }
+
+    /// Gate for per-agent `tool_groups` (W7): a tool matched only by dynamic
+    /// groups is offered when the message contains one of their keywords.
+    fn agentToolGroupAllows(self: *const Agent, name: []const u8, message: []const u8) bool {
+        if (self.agent_tool_groups.len == 0) return true;
+        var matched_any = false;
+        for (self.agent_tool_groups) |group| {
+            var name_match = false;
+            for (group.tools) |pattern| {
+                if (tools_mod.globMatch(pattern, name)) {
+                    name_match = true;
+                    break;
+                }
+            }
+            if (!name_match) continue;
+            matched_any = true;
+            if (group.always) return true;
+            for (group.keywords) |kw| {
+                if (containsAsciiIgnoreCase(message, kw)) return true;
+            }
+        }
+        return !matched_any;
+    }
+
     /// Build a subset of `self.tools` suitable for the text-based system prompt.
     /// Only includes built-in tools and MCP tools from `always` filter groups.
     /// Dynamic-group MCP tools are omitted — their schemas are still available
     /// via native API tool-calling when the turn keywords match.
     fn filterToolsForPromptText(self: *const Agent, arena: std.mem.Allocator) ![]const Tool {
-        if (self.tool_filter_groups.len == 0) return self.tools;
+        if (self.tool_filter_groups.len == 0 and self.agent_tool_groups.len == 0 and !self.deferredDiscoveryActive()) return self.tools;
 
         var result: std.ArrayListUnmanaged(Tool) = .empty;
         errdefer result.deinit(arena);
 
         for (self.tools) |t| {
+            if (!self.isToolOffered(t.name())) continue;
+            if (!self.agentToolGroupAllows(t.name(), "")) continue;
             if (!std.mem.startsWith(u8, t.name(), "mcp_")) {
                 try result.append(arena, t);
                 continue;
@@ -2259,15 +2325,20 @@ pub const Agent = struct {
         arena: std.mem.Allocator,
         user_message: []const u8,
     ) ![]const ToolSpec {
-        if (self.tool_filter_groups.len == 0) {
+        const has_other_gates = self.agent_tool_groups.len > 0 or self.deferredDiscoveryActive();
+        if (self.tool_filter_groups.len == 0 and !has_other_gates) {
             return self.prioritizeToolSpecsForTurn(arena, self.tool_specs, user_message);
         }
 
         var result: std.ArrayListUnmanaged(ToolSpec) = .empty;
 
         for (self.tool_specs) |spec| {
+            if (has_other_gates) {
+                if (!self.isToolOffered(spec.name)) continue;
+                if (!self.agentToolGroupAllows(spec.name, user_message)) continue;
+            }
             // Non-MCP tools are always included.
-            if (!std.mem.startsWith(u8, spec.name, "mcp_")) {
+            if (self.tool_filter_groups.len == 0 or !std.mem.startsWith(u8, spec.name, "mcp_")) {
                 try result.append(arena, spec);
                 continue;
             }
@@ -2307,6 +2378,173 @@ pub const Agent = struct {
         }
 
         return self.prioritizeToolSpecsForTurn(arena, try result.toOwnedSlice(arena), user_message);
+    }
+
+    fn isKnownToolName(self: *const Agent, name: []const u8) bool {
+        for (self.tool_specs) |spec| {
+            if (std.mem.eql(u8, spec.name, name)) return true;
+        }
+        return false;
+    }
+
+    /// Rendering of the deferred-tool namespace section (W8), capped at 4096
+    /// chars, listing namespaces and the names of described tools. Returns null
+    /// when deferred discovery is inactive.
+    fn buildNamespaceSectionText(self: *const Agent, allocator: std.mem.Allocator) !?[]const u8 {
+        if (!self.deferredDiscoveryActive()) return null;
+        const entries = try tools_mod.buildCatalogEntries(allocator, self.tools);
+        const base = try tools_mod.discovery.buildNamespaceSection(allocator, entries, 4096);
+        if (base.len == 0) return null;
+        if (self.described_tools.count() == 0) return base;
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer buf.deinit(allocator);
+        var writer: std.Io.Writer.Allocating = .fromArrayList(allocator, &buf);
+        try writer.writer.writeAll(base);
+        try writer.writer.writeAll("\nCallable now: ");
+        var first = true;
+        var it = self.described_tools.keyIterator();
+        while (it.next()) |key| {
+            if (!first) try writer.writer.writeAll(", ");
+            try writer.writer.writeAll(key.*);
+            first = false;
+        }
+        buf = writer.toArrayList();
+        return try buf.toOwnedSlice(allocator);
+    }
+
+    /// Scan a completed tool round for surface-changing calls: `describe_tools`
+    /// adds tools to the offered set (W8) and `handoff` resets the context (W9).
+    fn processToolRoundEffects(self: *Agent, arena: std.mem.Allocator, calls: []const ParsedToolCall) !void {
+        var handoff_note: ?[]const u8 = null;
+        for (calls) |call| {
+            if (std.mem.eql(u8, call.name, "describe_tools")) {
+                const parsed = std.json.parseFromSlice(std.json.Value, arena, call.arguments_json, .{}) catch continue;
+                const obj = switch (parsed.value) {
+                    .object => |o| o,
+                    else => continue,
+                };
+                const names_val = obj.get("names") orelse continue;
+                if (names_val != .array) continue;
+                for (names_val.array.items) |item| {
+                    if (item != .string) continue;
+                    const name = item.string;
+                    if (!self.isKnownToolName(name)) continue;
+                    if (self.described_tools.contains(name)) continue;
+                    const key = try self.allocator.dupe(u8, name);
+                    errdefer self.allocator.free(key);
+                    try self.described_tools.put(self.allocator, key, {});
+                    const pending_copy = try self.allocator.dupe(u8, name);
+                    try self.pending_tools_added.append(self.allocator, pending_copy);
+                    self.tool_surface_dirty = true;
+                }
+            } else if (std.mem.eql(u8, call.name, "handoff")) {
+                const parsed = std.json.parseFromSlice(std.json.Value, arena, call.arguments_json, .{}) catch continue;
+                const obj = switch (parsed.value) {
+                    .object => |o| o,
+                    else => continue,
+                };
+                const note_val = obj.get("note") orelse continue;
+                if (note_val == .string and std.mem.trim(u8, note_val.string, " \t\r\n").len > 0) {
+                    handoff_note = note_val.string;
+                }
+            }
+        }
+        if (handoff_note) |note| try self.applyHandoff(note);
+    }
+
+    /// W9: record a reset entry with the note and drop all older context so the
+    /// next request only carries the system prompt plus the note.
+    pub fn applyHandoff(self: *Agent, note: []const u8) !void {
+        const json = turn_persistence.encodeMarkerEntry(self.allocator, note, "") catch null;
+        if (json) |j| {
+            defer self.allocator.free(j);
+            if (turn_persistence.commitEntry(self.allocator, self.session_store, self.transcriptKey(), "reset", j)) |id| {
+                self.allocator.free(id);
+            }
+        }
+        var kept_system: ?OwnedMessage = null;
+        if (self.history.items.len > 0 and self.history.items[0].role == .system) {
+            kept_system = self.history.items[0];
+            for (self.history.items[1..]) |*msg| msg.deinit(self.allocator);
+        } else {
+            for (self.history.items) |*msg| msg.deinit(self.allocator);
+        }
+        self.history.clearRetainingCapacity();
+        if (kept_system) |sys| try self.history.append(self.allocator, sys);
+        try self.appendOwnedHistoryMessage(.{
+            .role = .user,
+            .content = try self.allocator.dupe(u8, note),
+        });
+    }
+
+    /// Append a `<system_update>` for the changed tool surface (tools_protocol /
+    /// tool_namespaces) and record a `system` transcript entry with tools_added.
+    fn appendToolSurfaceUpdate(self: *Agent, arena: std.mem.Allocator, turn_model_name: []const u8) !void {
+        const prompt_tools = try self.filterToolsForPromptText(arena);
+        const ns_section = try self.buildNamespaceSectionText(arena);
+        var map = try prompt.buildSectionMap(self.allocator, .{
+            .workspace_dir = self.workspace_dir,
+            .model_name = turn_model_name,
+            .tools = prompt_tools,
+            .timezone = "UTC",
+            .native_tools_enabled = self.provider.supportsNativeTools(),
+            .profile_name = self.profile_name,
+            .profile_system_prompt = self.profile_system_prompt,
+            .tool_namespace_section = ns_section,
+        });
+        var map_moved = false;
+        errdefer if (!map_moved) map.deinit();
+
+        var delta_buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer delta_buf.deinit(self.allocator);
+        var wrote_any = false;
+        const tool_keys = [_][]const u8{ "tools_protocol", "tool_namespaces" };
+        for (tool_keys) |key| {
+            const old = if (self.shown_sections) |*shown| shown.get(key) else null;
+            const new = map.get(key);
+            const same: bool = if (old) |old_text|
+                (new != null and std.mem.eql(u8, old_text, new.?))
+            else
+                new == null;
+            if (same) continue;
+            if (!wrote_any) try delta_buf.appendSlice(self.allocator, "<system_update>");
+            wrote_any = true;
+            if (new) |text| {
+                try delta_buf.appendSlice(self.allocator, text);
+            } else {
+                const removed_marker = try std.fmt.allocPrint(self.allocator, "<removed section=\"{s}\"/>", .{key});
+                defer self.allocator.free(removed_marker);
+                try delta_buf.appendSlice(self.allocator, removed_marker);
+            }
+        }
+        if (wrote_any) try delta_buf.appendSlice(self.allocator, "</system_update>");
+        const update_content: ?[]u8 = if (wrote_any) try self.allocator.dupe(u8, delta_buf.items) else null;
+        errdefer if (update_content) |c| self.allocator.free(c);
+        if (self.shown_sections) |*old_map| old_map.deinit();
+        self.shown_sections = map;
+        map_moved = true;
+        if (update_content) |content| {
+            try self.appendOwnedHistoryMessage(.{
+                .role = .system,
+                .content = content,
+            });
+        }
+
+        if (self.pending_tools_added.items.len > 0) {
+            var names_arena = std.heap.ArenaAllocator.init(self.allocator);
+            defer names_arena.deinit();
+            const names_arena_alloc = names_arena.allocator();
+            const names = try names_arena_alloc.alloc([]const u8, self.pending_tools_added.items.len);
+            for (self.pending_tools_added.items, 0..) |name, i| names[i] = name;
+            const entry_json = turn_persistence.encodeToolSurfaceEntry(names_arena_alloc, names) catch null;
+            if (entry_json) |j| {
+                if (turn_persistence.commitEntry(self.allocator, self.session_store, self.transcriptKey(), "system", j)) |id| {
+                    self.allocator.free(id);
+                }
+            }
+            for (self.pending_tools_added.items) |name| self.allocator.free(name);
+            self.pending_tools_added.clearRetainingCapacity();
+        }
     }
 
     /// Execute a single conversation turn: send messages to LLM, parse tool calls,
@@ -2395,6 +2633,10 @@ pub const Agent = struct {
             const active_skill_section = try commands.buildActiveSkillPromptSection(self);
             defer if (active_skill_section) |section| self.allocator.free(section);
 
+            var ns_arena_state = std.heap.ArenaAllocator.init(self.allocator);
+            defer ns_arena_state.deinit();
+            const tool_namespace_section: ?[]const u8 = self.buildNamespaceSectionText(ns_arena_state.allocator()) catch null;
+
             const use_sections = std.mem.eql(u8, self.prompt_style, "sections");
             var system_delta_appended = false;
             const full_system = if (use_sections) blk: {
@@ -2413,6 +2655,7 @@ pub const Agent = struct {
                     .profile_system_prompt = self.profile_system_prompt,
                     .active_skill_section = active_skill_section,
                     .history_tools_enabled = self.history_tools_enabled,
+                    .tool_namespace_section = tool_namespace_section,
                 });
                 const prev_map: ?*const sections.SectionMap = if (self.shown_sections != null) &self.shown_sections.? else null;
                 var plan = try sections.planSystemEntry(self.allocator, prev_map, &map);
@@ -2456,6 +2699,7 @@ pub const Agent = struct {
                 .observer = self.observer,
                 .native_tools_enabled = prompt_native_tools_enabled,
                 .history_tools_enabled = self.history_tools_enabled,
+                .tool_namespace_section = tool_namespace_section,
             });
 
             const final_system = blk: {
@@ -2662,6 +2906,11 @@ pub const Agent = struct {
 
             _ = iter_arena.reset(.retain_capacity);
             const arena = iter_arena.allocator();
+
+            if (self.tool_surface_dirty and iteration > 0) {
+                self.tool_surface_dirty = false;
+                self.appendToolSurfaceUpdate(arena, turn_model_name) catch {};
+            }
 
             const timer_start = std_compat.time.milliTimestamp();
             const is_streaming = self.stream_callback != null and self.stream_ctx != null and self.provider.supportsStreaming();
@@ -3435,6 +3684,10 @@ pub const Agent = struct {
                     self.pending_tool_entry_id = null;
                 }
             }
+
+            // W8/W9: apply tool-driven surface changes from this round
+            // (describe_tools adds tools, handoff resets the context).
+            self.processToolRoundEffects(arena, parsed_calls) catch {};
 
             // Free provider response fields now that all borrows are consumed.
             self.freeResponseFields(&response);
@@ -13712,4 +13965,262 @@ test "compaction: long session compacts before next call" {
     try std.testing.expect(agent.last_turn_compacted);
     try std.testing.expectEqual(@as(u64, 10_000), agent.last_context_window);
     try std.testing.expect(agent.last_context_estimate > 0);
+}
+
+test "tools: tool_groups dynamic keywords apply to non-MCP tools" {
+    const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var agent = try makeTestAgent(allocator);
+    defer agent.deinit();
+    allocator.free(agent.tool_specs);
+    agent.tool_specs = try allocator.alloc(ToolSpec, 2);
+    agent.tool_specs[0] = .{ .name = "shell", .description = "run shell", .parameters_json = "{}" };
+    agent.tool_specs[1] = .{ .name = "git", .description = "run git", .parameters_json = "{}" };
+    agent.tool_discovery = "off";
+    const groups = [_]config_types.ToolGroupConfig{
+        .{ .name = "vcs", .always = false, .tools = &.{"git"}, .keywords = &.{ "commit", "diff" } },
+    };
+    agent.agent_tool_groups = &groups;
+
+    const without_kw = try agent.filterToolSpecsForTurn(arena, "hello there");
+    try std.testing.expectEqual(@as(usize, 1), without_kw.len);
+    try std.testing.expectEqualStrings("shell", without_kw[0].name);
+
+    const with_kw = try agent.filterToolSpecsForTurn(arena, "please commit these changes");
+    try std.testing.expectEqual(@as(usize, 2), with_kw.len);
+    try std.testing.expectEqualStrings("git", with_kw[1].name);
+}
+
+test "tools: describe_tools adds tool to offered set" {
+    const allocator = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var agent = try makeTestAgent(allocator);
+    defer agent.deinit();
+    allocator.free(agent.tool_specs);
+    const names = [_][]const u8{
+        "shell",       "file_read",    "tool_search", "describe_tools", "git",       "extra_a",
+        "extra_b",     "extra_c",      "extra_d",     "extra_e",        "extra_f",   "extra_g",
+    };
+    agent.tool_specs = try allocator.alloc(ToolSpec, names.len);
+    for (names, 0..) |n, i| {
+        agent.tool_specs[i] = .{ .name = n, .description = "spec", .parameters_json = "{}" };
+    }
+    agent.tool_discovery = "auto";
+    agent.tool_discovery_threshold = 8;
+
+    try std.testing.expect(agent.deferredDiscoveryActive());
+    try std.testing.expect(agent.isToolOffered("shell"));
+    try std.testing.expect(!agent.isToolOffered("git"));
+
+    // Before discovery the native tool specs omit the deferred tool.
+    const before = try agent.filterToolSpecsForTurn(arena, "inspect repo");
+    for (before) |spec| try std.testing.expect(!std.mem.eql(u8, spec.name, "git"));
+
+    const calls = [_]ParsedToolCall{
+        .{ .name = "describe_tools", .arguments_json = "{\"names\":[\"git\"]}" },
+    };
+    try agent.processToolRoundEffects(arena, &calls);
+    try std.testing.expect(agent.isToolOffered("git"));
+    try std.testing.expect(agent.tool_surface_dirty);
+
+    // Next turn's specs include the newly described tool.
+    const after = try agent.filterToolSpecsForTurn(arena, "inspect repo");
+    var saw_git = false;
+    for (after) |spec| {
+        if (std.mem.eql(u8, spec.name, "git")) saw_git = true;
+    }
+    try std.testing.expect(saw_git);
+
+    // The tools delta is a system update listing the namespace section.
+    try agent.appendToolSurfaceUpdate(arena, "test-model");
+    var saw_update = false;
+    for (agent.history.items) |msg| {
+        if (msg.role == .system and std.mem.startsWith(u8, msg.content, "<system_update>")) {
+            saw_update = true;
+            try std.testing.expect(std.mem.indexOf(u8, msg.content, "tool_namespaces") != null);
+            try std.testing.expect(std.mem.indexOf(u8, msg.content, "Callable now: git") != null);
+        }
+    }
+    try std.testing.expect(saw_update);
+}
+
+test "prompt: namespace section appears past the tool-count threshold" {
+    const allocator = std.testing.allocator;
+    var agent = try makeTestAgent(allocator);
+    defer agent.deinit();
+    agent.tool_discovery = "auto";
+    agent.tool_discovery_threshold = 2;
+    agent.tool_specs = try allocator.dupe(ToolSpec, &.{
+        .{ .name = "shell", .description = "run shell", .parameters_json = "{}" },
+        .{ .name = "git", .description = "run git", .parameters_json = "{}" },
+        .{ .name = "calculator", .description = "math", .parameters_json = "{}" },
+    });
+    const section = try agent.buildNamespaceSectionText(allocator);
+    try std.testing.expect(section != null);
+    defer allocator.free(section.?);
+    try std.testing.expect(std.mem.indexOf(u8, section.?, "- fs: git") != null);
+    try std.testing.expect(std.mem.indexOf(u8, section.?, "- compute: calculator") != null);
+
+    agent.tool_discovery = "off";
+    const disabled = try agent.buildNamespaceSectionText(allocator);
+    try std.testing.expect(disabled == null);
+}
+
+test "handoff: writes reset entry and drops old context" {
+    const allocator = std.testing.allocator;
+    var mem = try memory_mod.SqliteMemory.init(allocator, ":memory:");
+    defer mem.deinit();
+    var agent = try makeTestAgent(allocator);
+    defer agent.deinit();
+    agent.session_store = mem.sessionStore();
+    agent.memory_session_id = "handoff-session";
+    agent.transcript_session_id = "handoff-session";
+
+    try agent.history.append(allocator, .{ .role = .system, .content = try allocator.dupe(u8, "sys") });
+    try agent.history.append(allocator, .{ .role = .user, .content = try allocator.dupe(u8, "old question") });
+    try agent.history.append(allocator, .{ .role = .assistant, .content = try allocator.dupe(u8, "old answer") });
+
+    try agent.applyHandoff("continue from the migration step");
+
+    try std.testing.expectEqual(@as(usize, 2), agent.history.items.len);
+    try std.testing.expectEqualStrings("sys", agent.history.items[0].content);
+    try std.testing.expectEqualStrings("continue from the migration step", agent.history.items[1].content);
+    try std.testing.expectEqual(providers.Role.user, agent.history.items[1].role);
+
+    const entries = try mem.sessionStore().loadEntries(allocator, "handoff-session");
+    defer memory_mod.freeSessionEntries(allocator, entries);
+    try std.testing.expectEqual(@as(usize, 1), entries.len);
+    try std.testing.expectEqualStrings("reset", entries[0].kind);
+    try std.testing.expect(std.mem.indexOf(u8, entries[0].data_json, "continue from the migration step") != null);
+}
+
+test "abort: cancels active tool round" {
+    const InterruptTool = struct {
+        const Self = @This();
+        agent: ?*Agent = null,
+        ran: *std.atomic.Value(bool),
+
+        pub const tool_name = "abort_probe";
+        pub const tool_description = "Requests /stop while executing";
+        pub const tool_params = "{\"type\":\"object\",\"properties\":{}}";
+        pub const vtable = tools_mod.ToolVTable(Self);
+
+        fn tool(self: *Self) Tool {
+            return .{ .ptr = @ptrCast(self), .vtable = &vtable };
+        }
+
+        pub fn execute(self: *Self, allocator: std.mem.Allocator, _: tools_mod.JsonObjectMap) !tools_mod.ToolResult {
+            self.ran.store(true, .release);
+            if (self.agent) |a| a.requestInterrupt();
+            return .{ .success = true, .output = try allocator.dupe(u8, "probe ran") };
+        }
+    };
+    const SecondTool = struct {
+        const Self = @This();
+        ran: *std.atomic.Value(bool),
+
+        pub const tool_name = "abort_second";
+        pub const tool_description = "Should never run after abort";
+        pub const tool_params = "{\"type\":\"object\",\"properties\":{}}";
+        pub const vtable = tools_mod.ToolVTable(Self);
+
+        fn tool(self: *Self) Tool {
+            return .{ .ptr = @ptrCast(self), .vtable = &vtable };
+        }
+
+        pub fn execute(self: *Self, allocator: std.mem.Allocator, _: tools_mod.JsonObjectMap) !tools_mod.ToolResult {
+            self.ran.store(true, .release);
+            return .{ .success = true, .output = try allocator.dupe(u8, "second ran") };
+        }
+    };
+    const TwoCallProvider = struct {
+        const Self = @This();
+        call_count: usize = 0,
+
+        fn chatWithSystem(_: *anyopaque, allocator: std.mem.Allocator, _: ?[]const u8, _: []const u8, _: []const u8, _: f64) anyerror![]const u8 {
+            return allocator.dupe(u8, "");
+        }
+
+        fn chat(ptr: *anyopaque, allocator: std.mem.Allocator, _: providers.ChatRequest, _: []const u8, _: f64) anyerror!providers.ChatResponse {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            self.call_count += 1;
+            const tool_calls = try allocator.alloc(providers.ToolCall, 2);
+            tool_calls[0] = .{ .id = try allocator.dupe(u8, "call-abort-1"), .name = try allocator.dupe(u8, "abort_probe"), .arguments = try allocator.dupe(u8, "{}") };
+            tool_calls[1] = .{ .id = try allocator.dupe(u8, "call-abort-2"), .name = try allocator.dupe(u8, "abort_second"), .arguments = try allocator.dupe(u8, "{}") };
+            return .{
+                .content = try allocator.dupe(u8, "running"),
+                .tool_calls = tool_calls,
+                .usage = .{},
+                .model = try allocator.dupe(u8, "test-model"),
+            };
+        }
+
+        fn supportsNativeTools(_: *anyopaque) bool {
+            return true;
+        }
+        fn getTraceId(_: *anyopaque) ?[32]u8 {
+            return null;
+        }
+        fn setTraceId(_: *anyopaque, _: [32]u8) void {}
+        fn getName(_: *anyopaque) []const u8 {
+            return "two-call-provider";
+        }
+        fn deinitFn(_: *anyopaque) void {}
+    };
+
+    const allocator = std.testing.allocator;
+    var first_ran = std.atomic.Value(bool).init(false);
+    var second_ran = std.atomic.Value(bool).init(false);
+    var first_impl = InterruptTool{ .ran = &first_ran };
+    var second_impl = SecondTool{ .ran = &second_ran };
+    const tools = [_]Tool{ first_impl.tool(), second_impl.tool() };
+    var specs = try allocator.alloc(ToolSpec, tools.len);
+    for (tools, 0..) |t, i| {
+        specs[i] = .{ .name = t.name(), .description = t.description(), .parameters_json = t.parametersJson() };
+    }
+
+    var provider_state = TwoCallProvider{};
+    const provider_vtable = Provider.VTable{
+        .chatWithSystem = TwoCallProvider.chatWithSystem,
+        .chat = TwoCallProvider.chat,
+        .supportsNativeTools = TwoCallProvider.supportsNativeTools,
+        .getName = TwoCallProvider.getName,
+        .deinit = TwoCallProvider.deinitFn,
+    };
+    const provider = Provider{ .ptr = @ptrCast(&provider_state), .vtable = &provider_vtable };
+
+    var noop = observability.NoopObserver{};
+    var agent = Agent{
+        .allocator = allocator,
+        .provider = provider,
+        .tools = &tools,
+        .tool_specs = specs,
+        .mem = null,
+        .observer = noop.observer(),
+        .model_name = "test-model",
+        .temperature = 0.7,
+        .workspace_dir = "/tmp",
+        .max_tool_iterations = 4,
+        .max_history_messages = 50,
+        .auto_save = false,
+        .history = .empty,
+        .total_tokens = 0,
+        .has_system_prompt = false,
+    };
+    defer agent.deinit();
+    first_impl.agent = &agent;
+
+    const response = try agent.turn("run abort probe");
+    defer allocator.free(response);
+
+    try std.testing.expect(first_ran.load(.acquire));
+    try std.testing.expect(!second_ran.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 1), provider_state.call_count);
+    try std.testing.expect(std.mem.indexOf(u8, response, "Interrupted by /stop") != null);
 }

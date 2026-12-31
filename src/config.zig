@@ -156,6 +156,10 @@ const SerializedNamedAgentConfig = struct {
     temperature: ?f64 = null,
     max_depth: u32 = 3,
     enable_pii_redaction: bool = true,
+    tools: ?[]const []const u8 = null,
+    tool_groups: []const config_types.ToolGroupConfig = &.{},
+    compaction: ?config_types.AgentCompactionOverride = null,
+    max_turns: ?u32 = null,
 };
 
 const SerializedModelRouteConfig = struct {
@@ -167,7 +171,7 @@ const SerializedModelRouteConfig = struct {
     quota_class: config_types.ModelRouteQuotaClass = .normal,
 };
 
-fn freeNamedAgentSlice(allocator: std.mem.Allocator, agents: []const NamedAgentConfig) void {
+pub fn freeNamedAgentSlice(allocator: std.mem.Allocator, agents: []const NamedAgentConfig) void {
     for (agents) |agent_cfg| {
         allocator.free(agent_cfg.name);
         allocator.free(agent_cfg.provider);
@@ -176,6 +180,21 @@ fn freeNamedAgentSlice(allocator: std.mem.Allocator, agents: []const NamedAgentC
         if (agent_cfg.system_prompt_path) |system_prompt_path| allocator.free(system_prompt_path);
         if (agent_cfg.workspace_path) |workspace_path| allocator.free(workspace_path);
         if (agent_cfg.api_key) |api_key| allocator.free(api_key);
+        if (agent_cfg.tools) |tools| {
+            for (tools) |t| allocator.free(t);
+            allocator.free(tools);
+        }
+        for (agent_cfg.tool_groups) |group| {
+            allocator.free(group.name);
+            for (group.tools) |t| allocator.free(t);
+            if (group.tools.len > 0) allocator.free(group.tools);
+            for (group.keywords) |kw| allocator.free(kw);
+            if (group.keywords.len > 0) allocator.free(group.keywords);
+        }
+        if (agent_cfg.tool_groups.len > 0) allocator.free(agent_cfg.tool_groups);
+        if (agent_cfg.compaction) |compaction| {
+            if (compaction.model) |model| allocator.free(model);
+        }
     }
     allocator.free(agents);
 }
@@ -1242,6 +1261,10 @@ pub const Config = struct {
                             .temperature = agent_cfg.temperature,
                             .max_depth = agent_cfg.max_depth,
                             .enable_pii_redaction = agent_cfg.enable_pii_redaction,
+                            .tools = agent_cfg.tools,
+                            .tool_groups = agent_cfg.tool_groups,
+                            .compaction = agent_cfg.compaction,
+                            .max_turns = agent_cfg.max_turns,
                         };
                         agent_count += 1;
                     }

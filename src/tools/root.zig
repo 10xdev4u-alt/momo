@@ -162,6 +162,9 @@ pub const process_util = @import("process_util.zig");
 pub const calculator = @import("calculator.zig");
 pub const sqlite_query = @import("sqlite_query.zig");
 pub const anonymize_text = @import("anonymize_text.zig");
+pub const discovery = @import("discovery.zig");
+pub const handoff = @import("handoff.zig");
+pub const subagent_messaging = @import("subagent_messaging.zig");
 
 // ── Core types ──────────────────────────────────────────────────────
 
@@ -205,6 +208,88 @@ pub const ExecutionMode = enum {
     /// shared state such as paths or an MCP stdio session).
     sequential,
 };
+
+/// Catalog metadata for a tool (W7/W8): which namespace it belongs to, whether
+/// it is offered directly when deferred discovery is active, and whether it
+/// needs an approval gate.
+pub const ToolCatalog = struct {
+    namespace: []const u8,
+    direct: bool,
+    requires_approval: bool = false,
+};
+
+/// Deterministic catalog classification derived from the tool name. Keeps the
+/// 30+ existing tool modules untouched while giving the discovery layer and the
+/// prompt namespace section a stable grouping.
+pub fn catalogForTool(name: []const u8) ToolCatalog {
+    if (std.mem.startsWith(u8, name, "mcp_")) {
+        return .{ .namespace = "mcp", .direct = false };
+    }
+    const Table = struct { name: []const u8, catalog: ToolCatalog };
+    const table = [_]Table{
+        .{ .name = "shell", .catalog = .{ .namespace = "shell", .direct = true, .requires_approval = true } },
+        .{ .name = "file_read", .catalog = .{ .namespace = "fs", .direct = true } },
+        .{ .name = "file_write", .catalog = .{ .namespace = "fs", .direct = true } },
+        .{ .name = "file_edit", .catalog = .{ .namespace = "fs", .direct = true } },
+        .{ .name = "file_append", .catalog = .{ .namespace = "fs", .direct = true } },
+        .{ .name = "file_delete", .catalog = .{ .namespace = "fs", .direct = false, .requires_approval = true } },
+        .{ .name = "file_read_hashed", .catalog = .{ .namespace = "fs", .direct = true } },
+        .{ .name = "file_edit_hashed", .catalog = .{ .namespace = "fs", .direct = true } },
+        .{ .name = "git", .catalog = .{ .namespace = "fs", .direct = false } },
+        .{ .name = "skill_read", .catalog = .{ .namespace = "fs", .direct = true } },
+        .{ .name = "http_request", .catalog = .{ .namespace = "web", .direct = false, .requires_approval = true } },
+        .{ .name = "web_search", .catalog = .{ .namespace = "web", .direct = true } },
+        .{ .name = "web_fetch", .catalog = .{ .namespace = "web", .direct = true } },
+        .{ .name = "browser", .catalog = .{ .namespace = "web", .direct = false } },
+        .{ .name = "browser_open", .catalog = .{ .namespace = "web", .direct = false } },
+        .{ .name = "screenshot", .catalog = .{ .namespace = "web", .direct = false } },
+        .{ .name = "pushover", .catalog = .{ .namespace = "web", .direct = false } },
+        .{ .name = "memory_store", .catalog = .{ .namespace = "memory", .direct = false } },
+        .{ .name = "memory_recall", .catalog = .{ .namespace = "memory", .direct = false } },
+        .{ .name = "memory_list", .catalog = .{ .namespace = "memory", .direct = false } },
+        .{ .name = "memory_forget", .catalog = .{ .namespace = "memory", .direct = false } },
+        .{ .name = "memory_search", .catalog = .{ .namespace = "memory", .direct = true } },
+        .{ .name = "memory_read", .catalog = .{ .namespace = "memory", .direct = true } },
+        .{ .name = "history_search", .catalog = .{ .namespace = "history", .direct = true } },
+        .{ .name = "history_read", .catalog = .{ .namespace = "history", .direct = true } },
+        .{ .name = "delegate", .catalog = .{ .namespace = "agents", .direct = false } },
+        .{ .name = "spawn", .catalog = .{ .namespace = "agents", .direct = false } },
+        .{ .name = "schedule", .catalog = .{ .namespace = "agents", .direct = false } },
+        .{ .name = "message", .catalog = .{ .namespace = "agents", .direct = false } },
+        .{ .name = "subagent_send", .catalog = .{ .namespace = "agents", .direct = true } },
+        .{ .name = "subagent_answer", .catalog = .{ .namespace = "agents", .direct = true } },
+        .{ .name = "subagent_list", .catalog = .{ .namespace = "agents", .direct = true } },
+        .{ .name = "tool_search", .catalog = .{ .namespace = "session", .direct = true } },
+        .{ .name = "describe_tools", .catalog = .{ .namespace = "session", .direct = true } },
+        .{ .name = "handoff", .catalog = .{ .namespace = "session", .direct = true } },
+        .{ .name = "calculator", .catalog = .{ .namespace = "compute", .direct = false } },
+        .{ .name = "image_info", .catalog = .{ .namespace = "compute", .direct = false } },
+        .{ .name = "sqlite_query", .catalog = .{ .namespace = "compute", .direct = false } },
+        .{ .name = "anonymize_text", .catalog = .{ .namespace = "compute", .direct = false } },
+        .{ .name = "i2c", .catalog = .{ .namespace = "compute", .direct = false } },
+        .{ .name = "spi", .catalog = .{ .namespace = "compute", .direct = false } },
+        .{ .name = "hardware_board_info", .catalog = .{ .namespace = "compute", .direct = false } },
+        .{ .name = "hardware_memory", .catalog = .{ .namespace = "compute", .direct = false } },
+        .{ .name = "composio", .catalog = .{ .namespace = "web", .direct = false } },
+    };
+    for (table) |row| {
+        if (std.mem.eql(u8, name, row.name)) return row.catalog;
+    }
+    return .{ .namespace = "general", .direct = false };
+}
+
+/// Glob match supporting a single `*` wildcard (`prefix*suffix`).
+pub fn globMatch(pattern: []const u8, text: []const u8) bool {
+    if (std.mem.eql(u8, pattern, "*")) return true;
+    if (std.mem.indexOfScalar(u8, pattern, '*')) |star| {
+        const prefix = pattern[0..star];
+        const suffix = pattern[star + 1 ..];
+        return text.len >= prefix.len + suffix.len and
+            std.mem.startsWith(u8, text, prefix) and
+            std.mem.endsWith(u8, text, suffix);
+    }
+    return std.mem.eql(u8, pattern, text);
+}
 
 /// Tool vtable — implement for any capability.
 /// Uses Zig's type-erased interface pattern.
@@ -253,6 +338,18 @@ pub const Tool = struct {
             .description = self.description(),
             .parameters_json = self.parametersJson(),
         };
+    }
+
+    pub fn catalog(self: Tool) ToolCatalog {
+        return catalogForTool(self.name());
+    }
+
+    pub fn isDirect(self: Tool) bool {
+        return self.catalog().direct;
+    }
+
+    pub fn requiresApproval(self: Tool) bool {
+        return self.catalog().requires_approval;
     }
 
     /// Free the heap-allocated backing struct. Safe to call even if
@@ -682,7 +779,92 @@ pub fn allTools(
 
     applyToolCustomizations(allocator, &list, opts.tools_config.tool_customizations);
 
+    // Session tools (W8/W9): handoff + deferred tool discovery.
+    const handoff_tool = try allocator.create(handoff.HandoffTool);
+    handoff_tool.* = .{};
+    try list.append(allocator, handoff_tool.tool());
+
+    const catalog_entries = try buildCatalogEntries(allocator, list.items);
+    errdefer allocator.free(catalog_entries);
+
+    const search_entries = try allocator.dupe(discovery.CatalogEntry, catalog_entries);
+    errdefer allocator.free(search_entries);
+    const search_tool = try allocator.create(discovery.ToolSearchTool);
+    search_tool.* = .{ .entries = search_entries };
+    try list.append(allocator, search_tool.tool());
+
+    const describe_entries = try allocator.dupe(discovery.CatalogEntry, catalog_entries);
+    defer allocator.free(catalog_entries);
+    errdefer allocator.free(describe_entries);
+    const describe_tool = try allocator.create(discovery.DescribeToolsTool);
+    describe_tool.* = .{ .entries = describe_entries };
+    try list.append(allocator, describe_tool.tool());
+
     return list.toOwnedSlice(allocator);
+}
+
+/// Snapshot the catalog metadata of a tool list for the discovery tools.
+pub fn buildCatalogEntries(allocator: std.mem.Allocator, tools: []const Tool) ![]discovery.CatalogEntry {
+    const entries = try allocator.alloc(discovery.CatalogEntry, tools.len);
+    for (tools, 0..) |t, i| {
+        const cat = t.catalog();
+        entries[i] = .{
+            .name = t.name(),
+            .namespace = cat.namespace,
+            .description = t.description(),
+            .parameters_json = t.parametersJson(),
+            .direct = cat.direct,
+        };
+    }
+    return entries;
+}
+
+/// Keep exactly the tools allowed by a per-agent profile (W7): the `tools`
+/// allowlist (exact names or globs) plus every tool matched by an `always`
+/// tool group. A null allowlist keeps all tools. Excluded tools are deinit'd
+/// and the original slice is freed; the result is a fresh owned slice.
+pub fn filterToolsByPolicy(
+    allocator: std.mem.Allocator,
+    tools: []Tool,
+    allowlist: ?[]const []const u8,
+    tool_groups: []const config_types.ToolGroupConfig,
+) ![]Tool {
+    if (allowlist == null and tool_groups.len == 0) return tools;
+
+    var kept: std.ArrayListUnmanaged(Tool) = .empty;
+    errdefer kept.deinit(allocator);
+    for (tools) |t| {
+        var allowed = allowlist == null;
+        const name = t.name();
+        if (!allowed) {
+            for (allowlist.?) |pattern| {
+                if (globMatch(pattern, name)) {
+                    allowed = true;
+                    break;
+                }
+            }
+        }
+        if (!allowed) {
+            for (tool_groups) |group| {
+                if (!group.always) continue;
+                for (group.tools) |pattern| {
+                    if (globMatch(pattern, name)) {
+                        allowed = true;
+                        break;
+                    }
+                }
+                if (allowed) break;
+            }
+        }
+        if (allowed) {
+            try kept.append(allocator, t);
+        } else {
+            t.deinit(allocator);
+        }
+    }
+    const owned = try kept.toOwnedSlice(allocator);
+    allocator.free(tools);
+    return owned;
 }
 
 /// Bind a memory backend to memory tools in a pre-built tool list.
@@ -757,6 +939,10 @@ pub fn subagentTools(
         tools_config: @import("../config.zig").ToolsConfig = .{},
         bootstrap_provider: ?bootstrap_mod.BootstrapProvider = null,
         backend_name: []const u8 = "hybrid",
+        /// Parent allowlist to inherit (W7). `spawn`, `delegate`, and `schedule`
+        /// are always removed; the `subagent_send`/`answer`/`list` trio is added.
+        allowlist: ?[]const []const u8 = null,
+        subagent_manager: ?*@import("../subagent.zig").SubagentManager = null,
     },
 ) ![]Tool {
     var list: std.ArrayList(Tool) = .empty;
@@ -859,6 +1045,38 @@ pub fn subagentTools(
     }
 
     applyToolCustomizations(allocator, &list, opts.tools_config.tool_customizations);
+
+    // Subagent tool surface (W7/W9): inherit the parent allowlist minus
+    // spawn/delegate/schedule, and add the send/answer/list trio instead.
+    if (opts.allowlist) |parent_allow| {
+        var kept: std.ArrayListUnmanaged(Tool) = .empty;
+        errdefer kept.deinit(allocator);
+        for (list.items) |t| {
+            const name = t.name();
+            const blocked = std.mem.eql(u8, name, "spawn") or
+                std.mem.eql(u8, name, "delegate") or
+                std.mem.eql(u8, name, "schedule");
+            var allowed = false;
+            if (!blocked) {
+                for (parent_allow) |pattern| {
+                    if (globMatch(pattern, name)) {
+                        allowed = true;
+                        break;
+                    }
+                }
+            }
+            if (allowed) {
+                try kept.append(allocator, t);
+            } else {
+                t.deinit(allocator);
+            }
+        }
+        list.deinit(allocator);
+        list = kept;
+    }
+    if (opts.subagent_manager != null or opts.allowlist != null) {
+        try subagent_messaging.appendSubagentMessagingTools(allocator, &list, opts.subagent_manager);
+    }
 
     return list.toOwnedSlice(allocator);
 }
@@ -1586,4 +1804,72 @@ test "all tools wires anonymize_text and end-to-end redacts an email" {
 
 test {
     @import("std").testing.refAllDecls(@This());
+}
+
+test "subagent: inherits filtered allowlist" {
+    const allocator = std.testing.allocator;
+    const parent_allow = [_][]const u8{ "file_read", "file_edit_hashed", "shell", "file_read_hashed", "spawn", "delegate", "schedule" };
+    const tools = try subagentTools(allocator, "/tmp/yc_test", .{
+        .allowlist = &parent_allow,
+    });
+    defer deinitTools(allocator, tools);
+
+    var saw_spawn = false;
+    var saw_delegate = false;
+    var saw_schedule = false;
+    var saw_read = false;
+    var saw_edit_hashed = false;
+    var saw_shell = false;
+    var saw_trio = false;
+    for (tools) |t| {
+        const n = t.name();
+        if (std.mem.eql(u8, n, "spawn")) saw_spawn = true;
+        if (std.mem.eql(u8, n, "delegate")) saw_delegate = true;
+        if (std.mem.eql(u8, n, "schedule")) saw_schedule = true;
+        if (std.mem.eql(u8, n, "file_read")) saw_read = true;
+        if (std.mem.eql(u8, n, "file_edit_hashed")) saw_edit_hashed = true;
+        if (std.mem.eql(u8, n, "shell")) saw_shell = true;
+        if (std.mem.eql(u8, n, "subagent_send")) saw_trio = true;
+        // Tools outside the parent allowlist never appear.
+        if (std.mem.eql(u8, n, "file_write") or std.mem.eql(u8, n, "git") or std.mem.eql(u8, n, "http_request")) {
+            return error.TestUnexpectedResult;
+        }
+    }
+    try std.testing.expect(!saw_spawn);
+    try std.testing.expect(!saw_delegate);
+    try std.testing.expect(!saw_schedule);
+    try std.testing.expect(saw_read);
+    try std.testing.expect(saw_edit_hashed);
+    try std.testing.expect(saw_shell);
+    try std.testing.expect(saw_trio);
+}
+
+test "tools: filterToolsByPolicy applies allowlist and always groups" {
+    const allocator = std.testing.allocator;
+    const built = try allTools(allocator, "/tmp/yc_test", .{});
+    const groups = [_]config_types.ToolGroupConfig{
+        .{ .name = "code", .always = true, .tools = &.{"file_edit_hashed"} },
+    };
+    const allow = [_][]const u8{ "file_read", "shell", "file_read_hashed" };
+    const filtered = try filterToolsByPolicy(allocator, built, &allow, &groups);
+    defer deinitTools(allocator, filtered);
+
+    var names: std.ArrayListUnmanaged([]const u8) = .empty;
+    defer names.deinit(allocator);
+    for (filtered) |t| try names.append(allocator, t.name());
+    try std.testing.expectEqual(@as(usize, 4), names.items.len);
+    for (allow) |want| {
+        var found = false;
+        for (names.items) |n| {
+            if (std.mem.eql(u8, n, want)) found = true;
+        }
+        try std.testing.expect(found);
+    }
+    var has_always = false;
+    for (names.items) |n| {
+        if (std.mem.eql(u8, n, "file_edit_hashed")) has_always = true;
+        try std.testing.expect(!std.mem.eql(u8, n, "file_write"));
+        try std.testing.expect(!std.mem.eql(u8, n, "web_search"));
+    }
+    try std.testing.expect(has_always);
 }

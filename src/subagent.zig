@@ -99,6 +99,7 @@ const ThreadContext = struct {
 pub const SubagentManager = struct {
     allocator: Allocator,
     tasks: std.AutoHashMapUnmanaged(u64, *TaskState),
+    messages: std.AutoHashMapUnmanaged(u64, std.ArrayListUnmanaged([]u8)) = .empty,
     next_id: u64,
     mutex: std_compat.sync.Mutex,
     config: SubagentConfig,
@@ -186,6 +187,59 @@ pub const SubagentManager = struct {
             self.allocator.destroy(state);
         }
         self.tasks.deinit(self.allocator);
+        var msg_it = self.messages.iterator();
+        while (msg_it.next()) |entry| {
+            for (entry.value_ptr.items) |msg| self.allocator.free(msg);
+            entry.value_ptr.deinit(self.allocator);
+        }
+        self.messages.deinit(self.allocator);
+    }
+
+    pub const TaskInfo = struct {
+        id: u64,
+        status: TaskStatus,
+        label: []const u8,
+    };
+
+    /// Append a mid-work note or answer for a subagent task.
+    pub fn pushMessage(self: *SubagentManager, task_id: u64, message: []const u8) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const copy = try self.allocator.dupe(u8, message);
+        errdefer self.allocator.free(copy);
+        const gop = try self.messages.getOrPut(self.allocator, task_id);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        try gop.value_ptr.append(self.allocator, copy);
+    }
+
+    pub fn messageCount(self: *SubagentManager, task_id: u64) usize {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const list = self.messages.get(task_id) orelse return 0;
+        return list.items.len;
+    }
+
+    pub fn listTasks(self: *SubagentManager, allocator: Allocator) ![]TaskInfo {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var infos: std.ArrayListUnmanaged(TaskInfo) = .empty;
+        errdefer infos.deinit(allocator);
+        var it = self.tasks.iterator();
+        while (it.next()) |entry| {
+            const state = entry.value_ptr.*;
+            try infos.append(allocator, .{ .id = entry.key_ptr.*, .status = state.status, .label = state.label });
+        }
+        std.mem.sort(TaskInfo, infos.items, {}, struct {
+            fn less(_: void, a: TaskInfo, b: TaskInfo) bool {
+                return a.id < b.id;
+            }
+        }.less);
+        return try infos.toOwnedSlice(allocator);
+    }
+
+    pub fn freeTaskInfos(self: *SubagentManager, allocator: Allocator, tasks: []TaskInfo) void {
+        _ = self;
+        allocator.free(tasks);
     }
 
     /// Spawn a background subagent. Returns task_id immediately.

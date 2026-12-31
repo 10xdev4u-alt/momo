@@ -234,6 +234,17 @@ fn parseApiKeyField(cfg: *const Config, value: std.json.Value) !?[]const u8 {
     };
 }
 
+fn freeToolGroupConfigs(allocator: std.mem.Allocator, groups: []const types.ToolGroupConfig) void {
+    for (groups) |group| {
+        allocator.free(group.name);
+        for (group.tools) |tool| allocator.free(tool);
+        if (group.tools.len > 0) allocator.free(group.tools);
+        for (group.keywords) |kw| allocator.free(kw);
+        if (group.keywords.len > 0) allocator.free(group.keywords);
+    }
+    if (groups.len > 0) allocator.free(groups);
+}
+
 fn freeNamedAgentConfig(allocator: std.mem.Allocator, agent_cfg: *types.NamedAgentConfig) void {
     allocator.free(agent_cfg.name);
     allocator.free(agent_cfg.provider);
@@ -242,6 +253,53 @@ fn freeNamedAgentConfig(allocator: std.mem.Allocator, agent_cfg: *types.NamedAge
     if (agent_cfg.system_prompt_path) |system_prompt_path| allocator.free(system_prompt_path);
     if (agent_cfg.workspace_path) |workspace_path| allocator.free(workspace_path);
     if (agent_cfg.api_key) |api_key| allocator.free(api_key);
+    if (agent_cfg.tools) |tools| {
+        for (tools) |t| allocator.free(t);
+        allocator.free(tools);
+    }
+    freeToolGroupConfigs(allocator, agent_cfg.tool_groups);
+    if (agent_cfg.compaction) |compaction| {
+        if (compaction.model) |model| allocator.free(model);
+    }
+}
+
+fn parseOwnedStringArray(allocator: std.mem.Allocator, arr: std.json.Array) ![]const []const u8 {
+    var list: std.ArrayListUnmanaged([]const u8) = .empty;
+    errdefer {
+        for (list.items) |item| allocator.free(item);
+        list.deinit(allocator);
+    }
+    for (arr.items) |item| {
+        if (item != .string) continue;
+        try list.append(allocator, try allocator.dupe(u8, item.string));
+    }
+    return try list.toOwnedSlice(allocator);
+}
+
+fn parseAgentToolGroups(allocator: std.mem.Allocator, arr: std.json.Array) ![]const types.ToolGroupConfig {
+    var list: std.ArrayListUnmanaged(types.ToolGroupConfig) = .empty;
+    errdefer {
+        freeToolGroupConfigs(allocator, list.items);
+        list.deinit(allocator);
+    }
+    for (arr.items) |item| {
+        if (item != .object) continue;
+        var group = types.ToolGroupConfig{};
+        if (item.object.get("name")) |nv| {
+            if (nv == .string) group.name = try allocator.dupe(u8, nv.string);
+        }
+        if (item.object.get("always")) |av| {
+            if (av == .bool) group.always = av.bool;
+        }
+        if (item.object.get("tools")) |tv| {
+            if (tv == .array) group.tools = try parseOwnedStringArray(allocator, tv.array);
+        }
+        if (item.object.get("keywords")) |kv| {
+            if (kv == .array) group.keywords = try parseOwnedStringArray(allocator, kv.array);
+        }
+        try list.append(allocator, group);
+    }
+    return try list.toOwnedSlice(allocator);
 }
 
 fn parsePrimaryModelObject(
@@ -541,6 +599,39 @@ fn parseNamedAgentObject(
     }
     if (item.object.get("enable_pii_redaction")) |v| {
         if (v == .bool) agent_cfg.enable_pii_redaction = v.bool;
+    }
+    if (item.object.get("tools")) |tv| {
+        if (tv == .array) agent_cfg.tools = try parseOwnedStringArray(allocator, tv.array);
+    }
+    if (item.object.get("tool_groups")) |gv| {
+        if (gv == .array) agent_cfg.tool_groups = try parseAgentToolGroups(allocator, gv.array);
+    }
+    if (item.object.get("max_turns")) |mv| {
+        if (mv == .integer and mv.integer > 0) agent_cfg.max_turns = @intCast(mv.integer);
+    }
+    if (item.object.get("compaction")) |cv| {
+        if (cv == .object) {
+            var comp = types.AgentCompactionOverride{};
+            if (cv.object.get("keep_recent")) |v| {
+                if (v == .integer and v.integer >= 0) comp.keep_recent = @intCast(v.integer);
+            }
+            if (cv.object.get("max_summary_chars")) |v| {
+                if (v == .integer and v.integer >= 0) comp.max_summary_chars = @intCast(v.integer);
+            }
+            if (cv.object.get("max_source_chars")) |v| {
+                if (v == .integer and v.integer >= 0) comp.max_source_chars = @intCast(v.integer);
+            }
+            if (cv.object.get("reserve_tokens")) |v| {
+                if (v == .integer and v.integer >= 0) comp.reserve_tokens = @intCast(v.integer);
+            }
+            if (cv.object.get("keep_recent_tokens")) |v| {
+                if (v == .integer and v.integer >= 0) comp.keep_recent_tokens = @intCast(v.integer);
+            }
+            if (cv.object.get("model")) |v| {
+                if (v == .string and v.string.len > 0) comp.model = try allocator.dupe(u8, v.string);
+            }
+            agent_cfg.compaction = comp;
+        }
     }
     return agent_cfg;
 }
@@ -1784,6 +1875,16 @@ pub fn parseJson(self: *Config, content: []const u8) !void {
             }
             if (ag.object.get("history_tools")) |v| {
                 if (v == .bool) self.agent.history_tools = v.bool;
+            }
+            if (ag.object.get("tool_discovery")) |v| {
+                if (v == .string) {
+                    if (std.mem.eql(u8, v.string, "auto") or std.mem.eql(u8, v.string, "always") or std.mem.eql(u8, v.string, "off")) {
+                        self.agent.tool_discovery = v.string;
+                    }
+                }
+            }
+            if (ag.object.get("tool_discovery_threshold")) |v| {
+                if (v == .integer and v.integer > 0) self.agent.tool_discovery_threshold = @intCast(v.integer);
             }
             if (ag.object.get("token_limit")) |v| {
                 if (v == .integer and v.integer >= 0) {
@@ -3224,4 +3325,78 @@ test "parseJson keeps fallback-only custom url provider refs in defaults" {
     try std.testing.expectEqualStrings("custom:https://fb.example.com/qianfan", cfg.default_provider);
     try std.testing.expect(cfg.default_model != null);
     try std.testing.expectEqualStrings("custom-model", cfg.default_model.?);
+}
+
+test "config: per-agent tool allowlist filters runtime tools" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const allocator = arena.allocator();
+    var cfg = Config{
+        .workspace_dir = "/tmp",
+        .config_path = "/tmp/config.json",
+        .allocator = allocator,
+    };
+
+    const json =
+        \\{
+        \\  "agents": {
+        \\    "defaults": { "model": { "primary": "openai/gpt-4.1-mini" } },
+        \\    "list": [
+        \\      {
+        \\        "name": "coding",
+        \\        "model": "openai/gpt-4.1-mini",
+        \\        "tools": ["file_read", "file_edit_hashed", "shell", "file_read_hashed"],
+        \\        "max_turns": 12,
+        \\        "compaction": { "keep_recent": 4, "reserve_tokens": 2048, "model": "openai/gpt-4.1-mini" }
+        \\      },
+        \\      {
+        \\        "name": "chat",
+        \\        "model": "openai/gpt-4.1-mini",
+        \\        "tools": ["memory_recall", "web_search"],
+        \\        "tool_groups": [
+        \\          { "name": "notes", "always": true, "tools": ["memory_store"] },
+        \\          { "name": "git", "tools": ["git"], "keywords": ["commit", "diff"] }
+        \\        ]
+        \\      }
+        \\    ]
+        \\  }
+        \\}
+    ;
+
+    try cfg.parseJson(json);
+    try std.testing.expectEqual(@as(usize, 2), cfg.agents.len);
+    const coding = cfg.agents[0];
+    try std.testing.expectEqualStrings("coding", coding.name);
+    try std.testing.expect(coding.tools != null);
+    try std.testing.expectEqual(@as(usize, 4), coding.tools.?.len);
+    try std.testing.expectEqualStrings("file_edit_hashed", coding.tools.?[1]);
+    try std.testing.expectEqual(@as(?u32, 12), coding.max_turns);
+    try std.testing.expect(coding.compaction != null);
+    try std.testing.expectEqual(@as(?u32, 4), coding.compaction.?.keep_recent);
+    try std.testing.expectEqual(@as(?u64, 2048), coding.compaction.?.reserve_tokens);
+
+    const chat = cfg.agents[1];
+    try std.testing.expectEqualStrings("chat", chat.name);
+    try std.testing.expectEqual(@as(usize, 2), chat.tool_groups.len);
+    try std.testing.expect(chat.tool_groups[0].always);
+    try std.testing.expectEqualStrings("notes", chat.tool_groups[0].name);
+    try std.testing.expect(!chat.tool_groups[1].always);
+    try std.testing.expectEqual(@as(usize, 2), chat.tool_groups[1].keywords.len);
+
+    // The coding allowlist keeps exactly those tools from a wider runtime set.
+    const tools_mod = @import("tools/root.zig");
+    const built = try tools_mod.allTools(allocator, "/tmp/yc_test", .{});
+    const filtered = try tools_mod.filterToolsByPolicy(allocator, built, coding.tools, coding.tool_groups);
+    try std.testing.expectEqual(@as(usize, 4), filtered.len);
+    var names: std.ArrayListUnmanaged([]const u8) = .empty;
+    for (filtered) |t| try names.append(allocator, t.name());
+    const expected = [_][]const u8{ "file_read", "file_read_hashed", "file_edit_hashed", "shell" };
+    try std.testing.expectEqual(expected.len, names.items.len);
+    for (expected) |want| {
+        var found = false;
+        for (names.items) |n| {
+            if (std.mem.eql(u8, n, want)) found = true;
+        }
+        try std.testing.expect(found);
+    }
 }
