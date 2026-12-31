@@ -1339,7 +1339,8 @@ pub const SessionManager = struct {
         var project_ctx = onboard.ProjectContext{};
         onboard.scaffoldWorkspace(self.allocator, workspace_dir, &project_ctx, bootstrap_provider) catch {};
 
-        const runtime_tools_built = tools_mod.allTools(self.allocator, workspace_dir, .{
+        const runtime_tools_built: []const tools_mod.Tool = blk_tools: {
+            const base = tools_mod.allTools(self.allocator, workspace_dir, .{
             .http_enabled = self.config.http_request.enabled,
             .http_allowed_domains = self.config.http_request.allowed_domains,
             .http_max_response_size = self.config.http_request.max_response_size,
@@ -1360,10 +1361,26 @@ pub const SessionManager = struct {
             .bootstrap_provider = bootstrap_provider,
             .backend_name = self.config.memory.backend,
             .sandbox_backend = self.config.security.sandbox.backend,
-            .team_config = if (comptime @import("team.zig").enabled) self.config else {},
-            .team_store = if (comptime @import("team.zig").enabled) session_store else {},
             .sandbox_enabled = self.config.sandboxEnabled(),
-        }) catch &.{};
+            }) catch &.{};
+            if (comptime @import("team.zig").enabled) {
+                if (base.len > 0) {
+                    const dpt_mod = @import("tools/delegate_to_peer.zig");
+                    if (self.allocator.alloc(tools_mod.Tool, base.len + 1)) |expanded| {
+                        @memcpy(expanded[0..base.len], base);
+                        if (self.allocator.create(dpt_mod.DelegateToPeerTool)) |dpt| {
+                            dpt.* = .{ .config = self.config, .store = session_store };
+                            expanded[base.len] = dpt.tool();
+                            self.allocator.free(base);
+                            break :blk_tools expanded;
+                        } else |_| {
+                            self.allocator.free(expanded);
+                        }
+                    } else |_| {}
+                }
+            }
+            break :blk_tools base;
+        };
         // Per-agent tool allowlist + always groups (W7): a profile configured
         // with `tools` gets exactly those tools; null keeps the full runtime set.
         const runtime_tools: []const tools_mod.Tool = blk: {

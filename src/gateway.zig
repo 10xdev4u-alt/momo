@@ -6135,7 +6135,12 @@ pub fn run(
                         };
                         card = a2a.handleAgentCardWithNode(req_allocator, cfg, vision_capable, team_node_id);
                     } else {
-                        card = a2a.handleAgentCard(req_allocator, cfg, vision_capable);
+                        card = if (comptime @import("team.zig").enabled) blk_card: {
+                            const team_mod = @import("team.zig");
+                            var tc = team_mod.loadTeamConfig(req_allocator, cfg) catch team_mod.TeamConfig{};
+                            defer tc.deinit(req_allocator);
+                            break :blk_card a2a.handleAgentCardWithNode(req_allocator, cfg, vision_capable, tc.server.node_id);
+                        } else a2a.handleAgentCard(req_allocator, cfg, vision_capable);
                     }
                     response_status = card.status;
                     response_body = card.body;

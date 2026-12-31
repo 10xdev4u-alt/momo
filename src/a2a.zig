@@ -455,13 +455,55 @@ pub const A2aResponse = struct {
 /// vision_capable: probe result from SessionManager.probeVision(); null = not confirmed.
 /// Operators may still force advertising via cfg.a2a.multi_modal when needed.
 pub fn handleAgentCard(allocator: std.mem.Allocator, cfg: *const Config, vision_capable: ?bool) A2aResponse {
-    if (comptime team_enabled) {
-        const team = @import("team.zig");
-        var tc = team.loadTeamConfig(allocator, cfg) catch team.TeamConfig{};
-        defer tc.deinit(allocator);
-        return handleAgentCardWithNode(allocator, cfg, vision_capable, tc.server.node_id);
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(allocator);
+
+    const endpoint_url = buildEndpointUrl(allocator, cfg.a2a.url) catch return errorResponse();
+    defer allocator.free(endpoint_url);
+
+    var buf_writer: std.Io.Writer.Allocating = .fromArrayList(allocator, &buf);
+    const w = &buf_writer.writer;
+    w.writeAll("{\"name\":\"") catch return errorResponse();
+    gateway.jsonEscapeInto(w, cfg.a2a.name) catch return errorResponse();
+    w.writeAll("\",\"description\":\"") catch return errorResponse();
+    gateway.jsonEscapeInto(w, cfg.a2a.description) catch return errorResponse();
+    w.writeAll("\",\"protocolVersion\":\"") catch return errorResponse();
+    w.writeAll(A2A_PROTOCOL_VERSION) catch return errorResponse();
+    w.writeAll("\",\"version\":\"") catch return errorResponse();
+    gateway.jsonEscapeInto(w, cfg.a2a.version) catch return errorResponse();
+    // url field for backward compatibility with older A2A clients.
+    w.writeAll("\",\"url\":\"") catch return errorResponse();
+    gateway.jsonEscapeInto(w, endpoint_url) catch return errorResponse();
+    // supported_interfaces per latest spec (required).
+    w.writeAll("\",\"supportedInterfaces\":[{\"url\":\"") catch return errorResponse();
+    gateway.jsonEscapeInto(w, endpoint_url) catch return errorResponse();
+    w.writeAll("\",\"protocolBinding\":\"JSONRPC\",\"protocolVersion\":\"") catch return errorResponse();
+    w.writeAll(A2A_PROTOCOL_VERSION) catch return errorResponse();
+    w.writeAll("\"}],\"preferredTransport\":\"JSONRPC\"") catch return errorResponse();
+    w.writeAll(",\"provider\":{\"organization\":\"") catch return errorResponse();
+    gateway.jsonEscapeInto(w, cfg.a2a.name) catch return errorResponse();
+    w.writeAll("\",\"url\":\"") catch return errorResponse();
+    if (cfg.a2a.url.len > 0) {
+        gateway.jsonEscapeInto(w, cfg.a2a.url) catch return errorResponse();
+    } else {
+        w.writeAll("https://github.com/nullclaw/nullclaw") catch return errorResponse();
     }
-    return handleAgentCardWithNode(allocator, cfg, vision_capable, null);
+    w.writeAll("\"}") catch return errorResponse();
+    const effective_multi_modal = cfg.a2a.multi_modal or vision_capable == true;
+    if (effective_multi_modal) {
+        w.writeAll(",\"capabilities\":{\"streaming\":true,\"multi_modal\":true}") catch return errorResponse();
+    } else {
+        w.writeAll(",\"capabilities\":{\"streaming\":true}") catch return errorResponse();
+    }
+    w.writeAll(",\"securitySchemes\":{\"bearerAuth\":{\"type\":\"http\",\"scheme\":\"bearer\",\"description\":\"Use a pairing token from /pair as the bearer token.\"}}") catch return errorResponse();
+    w.writeAll(",\"security\":[{\"bearerAuth\":[]}]") catch return errorResponse();
+    w.writeAll(",\"defaultInputModes\":[\"text/plain\"],\"defaultOutputModes\":[\"text/plain\"]") catch return errorResponse();
+    w.writeAll(",\"skills\":[{\"id\":\"chat\",\"name\":\"General Chat\",\"description\":\"General-purpose AI assistant\",\"tags\":[\"chat\",\"general\"]}]") catch return errorResponse();
+    w.writeAll("}") catch return errorResponse();
+
+    buf = buf_writer.toArrayList();
+    const body = buf.toOwnedSlice(allocator) catch return errorResponse();
+    return .{ .body = body };
 }
 
 /// Build the A2A agent card, optionally advertising the node id (team mode).

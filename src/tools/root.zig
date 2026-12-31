@@ -135,7 +135,6 @@ pub const history_tools = @import("history_tools.zig");
 pub const skill_read = @import("skill_read.zig");
 pub const schedule = @import("schedule.zig");
 pub const delegate = @import("delegate.zig");
-pub const delegate_to_peer = @import("delegate_to_peer.zig");
 pub const browser = @import("browser.zig");
 pub const image = @import("image.zig");
 pub const composio = @import("composio.zig");
@@ -223,11 +222,6 @@ pub const ToolCatalog = struct {
 /// 30+ existing tool modules untouched while giving the discovery layer and the
 /// prompt namespace section a stable grouping.
 pub fn catalogForTool(name: []const u8) ToolCatalog {
-    if (comptime @import("../team.zig").enabled) {
-        if (std.mem.eql(u8, name, "delegate_to_peer")) {
-            return .{ .namespace = "agents", .direct = false };
-        }
-    }
     if (std.mem.startsWith(u8, name, "mcp_")) {
         return .{ .namespace = "mcp", .direct = false };
     }
@@ -524,8 +518,6 @@ pub fn allTools(
         backend_name: []const u8 = "hybrid",
         sandbox_backend: ConfigSandboxBackend = .auto,
         sandbox_enabled: bool = true,
-        team_config: if (@import("../team.zig").enabled) ?*const @import("../config.zig").Config else void = if (@import("../team.zig").enabled) null else {},
-        team_store: if (@import("../team.zig").enabled) ?@import("../memory/root.zig").SessionStore else void = if (@import("../team.zig").enabled) null else {},
     },
 ) ![]Tool {
     var list: std.ArrayList(Tool) = .empty;
@@ -693,17 +685,6 @@ pub fn allTools(
         .depth = opts.delegate_depth,
     };
     try list.append(allocator, dlt.tool());
-
-    if (comptime @import("../team.zig").enabled) {
-        if (opts.team_config != null) {
-            const dpt = try allocator.create(delegate_to_peer.DelegateToPeerTool);
-            dpt.* = .{
-                .config = opts.team_config,
-                .store = opts.team_store,
-            };
-            try list.append(allocator, dpt.tool());
-        }
-    }
 
     const scht = try allocator.create(schedule.ScheduleTool);
     scht.* = .{};
