@@ -307,10 +307,11 @@ pub fn encodeSystemEntry(allocator: std.mem.Allocator, baseline: bool, entries: 
     });
 }
 
-pub fn encodeToolSurfaceEntry(allocator: std.mem.Allocator, tools_added: []const []const u8) ![]u8 {
+pub fn encodeToolSurfaceEntry(allocator: std.mem.Allocator, tools_added: []const []const u8, tools_removed: []const []const u8) ![]u8 {
     return std.json.Stringify.valueAlloc(allocator, .{
         .baseline = false,
         .tools_added = tools_added,
+        .tools_removed = tools_removed,
     }, .{});
 }
 
@@ -868,8 +869,8 @@ test "retry: crash restarts limited to 5" {
         }
         try std.testing.expect(std.mem.eql(u8, tasks[0].state, "interrupted"));
         restarts_before_bail = tasks[0].restarts;
-        // Simulate another crash while running.
-        try store.saveTask(.{ .id = task_id, .session_id = sid, .kind = "generation", .state = "running" });
+        // Simulate another crash while running (keeping the restart count).
+        try store.updateTask(task_id, "running", null, tasks[0].restarts);
     }
     try std.testing.expectEqual(@as(u32, MAX_TASK_RESTARTS - 1), restarts_before_bail);
     try std.testing.expectEqual(@as(u32, 5), MAX_TASK_RESTARTS);

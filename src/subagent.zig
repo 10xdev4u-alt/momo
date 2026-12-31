@@ -79,6 +79,8 @@ pub const TaskRunRequest = struct {
     allow_raw_url_chars: bool,
     configured_providers: []const config_types.ProviderEntry,
     observer: ?observability.Observer = null,
+    /// Parent agent tool allowlist to inherit (W7/W9).
+    allowlist: ?[]const []const u8 = null,
 };
 
 pub const TaskRunnerFn = *const fn (allocator: Allocator, request: TaskRunRequest) anyerror![]const u8;
@@ -372,12 +374,16 @@ pub const SubagentManager = struct {
     }
 
     fn formatTaskCompletionContent(allocator: Allocator, label: []const u8, result: ?[]const u8, err_msg: ?[]const u8) ![]u8 {
+        // Sender block (W9): attribute the report to the subagent, matching the
+        // <sender kind=.../> format used for people and peer agents.
+        const sender = try std.fmt.allocPrint(allocator, "<sender kind=\"subagent\" id=\"spawn:{s}\" name=\"{s}\"/>\n", .{ label, label });
+        defer allocator.free(sender);
         return if (result) |r|
-            try std.fmt.allocPrint(allocator, "[Subagent '{s}' completed]\n{s}", .{ label, r })
+            try std.fmt.allocPrint(allocator, "{s}[Subagent '{s}' completed]\n{s}", .{ sender, label, r })
         else if (err_msg) |e|
-            try std.fmt.allocPrint(allocator, "[Subagent '{s}' failed]\n{s}", .{ label, e })
+            try std.fmt.allocPrint(allocator, "{s}[Subagent '{s}' failed]\n{s}", .{ sender, label, e })
         else
-            try std.fmt.allocPrint(allocator, "[Subagent '{s}' finished]", .{label});
+            try std.fmt.allocPrint(allocator, "{s}[Subagent '{s}' finished]", .{ sender, label });
     }
 
     /// Mark a task as completed or failed. Thread-safe.
@@ -630,6 +636,7 @@ fn subagentThreadFn(ctx: *ThreadContext) void {
     var explicit_api_key: ?[]const u8 = null;
     var effective_workspace = ctx.manager.workspace_dir;
     var resolved_workspace: ?[]const u8 = null;
+    var inherited_allowlist: ?[]const []const u8 = null;
     defer if (resolved_workspace) |workspace_dir| ctx.manager.allocator.free(workspace_dir);
 
     if (ctx.agent_name) |agent_name| {
@@ -643,6 +650,7 @@ fn subagentThreadFn(ctx: *ThreadContext) void {
         explicit_api_key = agent_cfg.api_key;
         if (agent_cfg.system_prompt) |sp| system_prompt = sp;
         if (agent_cfg.temperature) |t| temperature = t;
+        inherited_allowlist = agent_cfg.tools;
         if (agent_cfg.workspace_path) |workspace_path| {
             resolved_workspace = resolveWorkspacePath(
                 ctx.manager.allocator,
@@ -687,6 +695,7 @@ fn subagentThreadFn(ctx: *ThreadContext) void {
             .allow_raw_url_chars = ctx.manager.allow_raw_url_chars,
             .configured_providers = ctx.manager.configured_providers,
             .observer = ctx.manager.observer,
+            .allowlist = inherited_allowlist,
         };
 
         const result = runner(ctx.manager.allocator, request) catch |err| {

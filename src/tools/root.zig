@@ -1238,8 +1238,9 @@ test "all tools includes extras when enabled" {
     //        sqlite_query, anonymize_text, memory_store, memory_recall,
     //        memory_list, memory_forget, delegate, schedule, spawn, pushover,
     //        http_request, web_search, web_fetch, browser, memory_search,
-    //        memory_read, history_search, history_read, skill_read = 30
-    try std.testing.expectEqual(@as(usize, 30), tools.len);
+    //        memory_read, history_search, history_read, skill_read,
+    //        handoff, tool_search, describe_tools = 33
+    try std.testing.expectEqual(@as(usize, 33), tools.len);
 }
 
 test "all tools excludes extras when disabled" {
@@ -1251,8 +1252,8 @@ test "all tools excludes extras when disabled" {
     //        sqlite_query, anonymize_text, memory_store, memory_recall,
     //        memory_list, memory_forget, memory_search, memory_read,
     //        history_search, history_read, skill_read, delegate, schedule,
-    //        spawn = 25
-    try std.testing.expectEqual(@as(usize, 25), tools.len);
+    //        spawn, handoff, tool_search, describe_tools = 28
+    try std.testing.expectEqual(@as(usize, 28), tools.len);
 }
 
 test "all tools apply configured descriptions and enabled filters" {
@@ -1278,7 +1279,7 @@ test "all tools apply configured descriptions and enabled filters" {
 
     try std.testing.expect(!saw_shell);
     try std.testing.expect(saw_file_read);
-    try std.testing.expectEqual(@as(usize, 24), tools.len);
+    try std.testing.expectEqual(@as(usize, 27), tools.len);
 }
 
 test "all tools defers shell sandbox initialization by default" {

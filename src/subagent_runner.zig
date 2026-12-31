@@ -101,6 +101,7 @@ pub fn runTaskWithTools(
         .tools_config = request.tools_config,
         .bootstrap_provider = bootstrap_provider,
         .backend_name = request.memory_config.backend,
+        .allowlist = request.allowlist,
     });
     defer tools_mod.deinitTools(allocator, tools);
 

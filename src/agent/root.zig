@@ -579,8 +579,11 @@ pub const Agent = struct {
     described_tools: std.StringHashMapUnmanaged(void) = .empty,
     /// True when a tool round changed the offered tool set (next request gets a delta).
     tool_surface_dirty: bool = false,
-    /// Names added to the offered set since the last tools delta (owned).
+    /// Names added/removed from the offered set since the last tools delta (owned).
     pending_tools_added: std.ArrayListUnmanaged([]u8) = .empty,
+    pending_tools_removed: std.ArrayListUnmanaged([]u8) = .empty,
+    /// Names of tools offered on the last request (owned); diffed for switch deltas.
+    shown_tool_names: std.ArrayListUnmanaged([]u8) = .empty,
 
     /// Tool customization config (system_prompt overrides, triggers, enabled flags).
     tools_config: config_types.ToolsConfig = .{},
@@ -954,6 +957,10 @@ pub const Agent = struct {
         }
         for (self.pending_tools_added.items) |name| self.allocator.free(name);
         self.pending_tools_added.deinit(self.allocator);
+        for (self.pending_tools_removed.items) |name| self.allocator.free(name);
+        self.pending_tools_removed.deinit(self.allocator);
+        for (self.shown_tool_names.items) |name| self.allocator.free(name);
+        self.shown_tool_names.deinit(self.allocator);
         if (self.last_route_trace) |trace| self.allocator.free(trace);
         if (self.exec_node_id_owned and self.exec_node_id != null) self.allocator.free(self.exec_node_id.?);
         if (self.tts_provider_owned and self.tts_provider != null) self.allocator.free(self.tts_provider.?);
@@ -2392,8 +2399,19 @@ pub const Agent = struct {
     /// when deferred discovery is inactive.
     fn buildNamespaceSectionText(self: *const Agent, allocator: std.mem.Allocator) !?[]const u8 {
         if (!self.deferredDiscoveryActive()) return null;
-        const entries = try tools_mod.buildCatalogEntries(allocator, self.tools);
-        const base = try tools_mod.discovery.buildNamespaceSection(allocator, entries, 4096);
+        var entries: std.ArrayListUnmanaged(tools_mod.discovery.CatalogEntry) = .empty;
+        defer entries.deinit(allocator);
+        for (self.tool_specs) |spec| {
+            const cat = tools_mod.catalogForTool(spec.name);
+            try entries.append(allocator, .{
+                .name = spec.name,
+                .namespace = cat.namespace,
+                .description = spec.description,
+                .parameters_json = spec.parameters_json,
+                .direct = cat.direct,
+            });
+        }
+        const base = try tools_mod.discovery.buildNamespaceSection(allocator, entries.items, 4096);
         if (base.len == 0) return null;
         if (self.described_tools.count() == 0) return base;
         var buf: std.ArrayListUnmanaged(u8) = .empty;
@@ -2530,13 +2548,15 @@ pub const Agent = struct {
             });
         }
 
-        if (self.pending_tools_added.items.len > 0) {
+        if (self.pending_tools_added.items.len > 0 or self.pending_tools_removed.items.len > 0) {
             var names_arena = std.heap.ArenaAllocator.init(self.allocator);
             defer names_arena.deinit();
             const names_arena_alloc = names_arena.allocator();
-            const names = try names_arena_alloc.alloc([]const u8, self.pending_tools_added.items.len);
-            for (self.pending_tools_added.items, 0..) |name, i| names[i] = name;
-            const entry_json = turn_persistence.encodeToolSurfaceEntry(names_arena_alloc, names) catch null;
+            const added = try names_arena_alloc.alloc([]const u8, self.pending_tools_added.items.len);
+            for (self.pending_tools_added.items, 0..) |name, i| added[i] = name;
+            const removed = try names_arena_alloc.alloc([]const u8, self.pending_tools_removed.items.len);
+            for (self.pending_tools_removed.items, 0..) |name, i| removed[i] = name;
+            const entry_json = turn_persistence.encodeToolSurfaceEntry(names_arena_alloc, added, removed) catch null;
             if (entry_json) |j| {
                 if (turn_persistence.commitEntry(self.allocator, self.session_store, self.transcriptKey(), "system", j)) |id| {
                     self.allocator.free(id);
@@ -2544,6 +2564,8 @@ pub const Agent = struct {
             }
             for (self.pending_tools_added.items) |name| self.allocator.free(name);
             self.pending_tools_added.clearRetainingCapacity();
+            for (self.pending_tools_removed.items) |name| self.allocator.free(name);
+            self.pending_tools_removed.clearRetainingCapacity();
         }
     }
 
@@ -2907,11 +2929,6 @@ pub const Agent = struct {
             _ = iter_arena.reset(.retain_capacity);
             const arena = iter_arena.allocator();
 
-            if (self.tool_surface_dirty and iteration > 0) {
-                self.tool_surface_dirty = false;
-                self.appendToolSurfaceUpdate(arena, turn_model_name) catch {};
-            }
-
             const timer_start = std_compat.time.milliTimestamp();
             const is_streaming = self.stream_callback != null and self.stream_ctx != null and self.provider.supportsStreaming();
             const native_tools_enabled = self.provider.supportsNativeTools();
@@ -2919,6 +2936,50 @@ pub const Agent = struct {
 
             // Filter tool specs for this turn (arena-owned; may be self.tool_specs directly if no groups).
             const turn_tool_specs = try self.filterToolSpecsForTurn(arena, effective_user_message);
+            // W7/W8 switch delta: when the offered set changed since the last
+            // shown surface (config flip, dynamic group, describe_tools), record
+            // toolsAdded/toolsRemoved and append a system_update next request.
+            {
+                var surface_changed = false;
+                for (self.shown_tool_names.items) |old_name| {
+                    var still = false;
+                    for (turn_tool_specs) |spec| {
+                        if (std.mem.eql(u8, spec.name, old_name)) {
+                            still = true;
+                            break;
+                        }
+                    }
+                    if (!still) {
+                        try self.pending_tools_removed.append(self.allocator, try self.allocator.dupe(u8, old_name));
+                        surface_changed = true;
+                    }
+                }
+                if (self.shown_tool_names.items.len > 0) {
+                    for (turn_tool_specs) |spec| {
+                        var had = false;
+                        for (self.shown_tool_names.items) |old_name| {
+                            if (std.mem.eql(u8, spec.name, old_name)) {
+                                had = true;
+                                break;
+                            }
+                        }
+                        if (!had) {
+                            try self.pending_tools_added.append(self.allocator, try self.allocator.dupe(u8, spec.name));
+                            surface_changed = true;
+                        }
+                    }
+                }
+                for (self.shown_tool_names.items) |old_name| self.allocator.free(old_name);
+                self.shown_tool_names.clearRetainingCapacity();
+                for (turn_tool_specs) |spec| {
+                    try self.shown_tool_names.append(self.allocator, try self.allocator.dupe(u8, spec.name));
+                }
+                if (surface_changed and self.shown_sections != null) self.tool_surface_dirty = true;
+            }
+            if (self.tool_surface_dirty and iteration > 0) {
+                self.tool_surface_dirty = false;
+                self.appendToolSurfaceUpdate(arena, turn_model_name) catch {};
+            }
             const priority_tool = self.priorityToolForSpecsMessage(turn_tool_specs, effective_user_message);
 
             // Pre-request threshold compaction: compact before the request is
@@ -13976,9 +14037,10 @@ test "tools: tool_groups dynamic keywords apply to non-MCP tools" {
     var agent = try makeTestAgent(allocator);
     defer agent.deinit();
     allocator.free(agent.tool_specs);
-    agent.tool_specs = try allocator.alloc(ToolSpec, 2);
-    agent.tool_specs[0] = .{ .name = "shell", .description = "run shell", .parameters_json = "{}" };
-    agent.tool_specs[1] = .{ .name = "git", .description = "run git", .parameters_json = "{}" };
+    const specs_two = try allocator.alloc(ToolSpec, 2);
+    specs_two[0] = .{ .name = "shell", .description = "run shell", .parameters_json = "{}" };
+    specs_two[1] = .{ .name = "git", .description = "run git", .parameters_json = "{}" };
+    agent.tool_specs = specs_two;
     agent.tool_discovery = "off";
     const groups = [_]config_types.ToolGroupConfig{
         .{ .name = "vcs", .always = false, .tools = &.{"git"}, .keywords = &.{ "commit", "diff" } },
@@ -14007,10 +14069,11 @@ test "tools: describe_tools adds tool to offered set" {
         "shell",       "file_read",    "tool_search", "describe_tools", "git",       "extra_a",
         "extra_b",     "extra_c",      "extra_d",     "extra_e",        "extra_f",   "extra_g",
     };
-    agent.tool_specs = try allocator.alloc(ToolSpec, names.len);
+    const many_specs = try allocator.alloc(ToolSpec, names.len);
     for (names, 0..) |n, i| {
-        agent.tool_specs[i] = .{ .name = n, .description = "spec", .parameters_json = "{}" };
+        many_specs[i] = .{ .name = n, .description = "spec", .parameters_json = "{}" };
     }
+    agent.tool_specs = many_specs;
     agent.tool_discovery = "auto";
     agent.tool_discovery_threshold = 8;
 

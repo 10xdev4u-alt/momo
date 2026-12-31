@@ -257,28 +257,24 @@ pub fn buildNamespaceSection(
 
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buf.deinit(allocator);
-    var writer: std.Io.Writer.Allocating = .fromArrayList(allocator, &buf);
-    const w = &writer.writer;
-    try w.writeAll("Deferred tools are available by namespace. Call `tool_search` to find one, then `describe_tools` to load its schema before calling it.\n");
+    try buf.appendSlice(allocator, "Deferred tools are available by namespace. Call `tool_search` to find one, then `describe_tools` to load its schema before calling it.\n");
     for (groups.items) |g| {
         var line: std.ArrayListUnmanaged(u8) = .empty;
         defer line.deinit(allocator);
-        var lw: std.Io.Writer.Allocating = .fromArrayList(allocator, &line);
-        try lw.writer.print("\n- {s}: ", .{g.namespace});
+        try line.appendSlice(allocator, "\n- ");
+        try line.appendSlice(allocator, g.namespace);
+        try line.appendSlice(allocator, ": ");
         for (g.names.items, 0..) |name, idx| {
-            if (idx > 0) try lw.writer.writeAll(", ");
-            try lw.writer.writeAll(name);
+            if (idx > 0) try line.appendSlice(allocator, ", ");
+            try line.appendSlice(allocator, name);
         }
-        line = lw.toArrayList();
         if (buf.items.len + line.items.len > max_chars) {
             const remaining = max_chars -| buf.items.len;
-            if (remaining > 16) try w.writeAll(line.items[0..@min(remaining, line.items.len)]);
+            if (remaining > 0) try buf.appendSlice(allocator, line.items[0..@min(remaining, line.items.len)]);
             break;
         }
-        try w.writeAll(line.items);
-        buf = writer.toArrayList();
+        try buf.appendSlice(allocator, line.items);
     }
-    buf = writer.toArrayList();
     return try buf.toOwnedSlice(allocator);
 }
 
