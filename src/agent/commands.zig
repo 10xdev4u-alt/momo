@@ -3522,6 +3522,12 @@ fn formatStatus(self: anytype) ![]const u8 {
     }
     try w.print("{s}: {d} messages\n", .{ history_label, self.history.items.len });
     try w.print("{s}: {d}\n", .{ tokens_label, self.total_tokens });
+    if (@hasField(@TypeOf(self.*), "last_context_window") and self.last_context_window > 0) {
+        const est = self.last_context_estimate;
+        const win = self.last_context_window;
+        const pct = if (win > 0) (est * 100) / win else 0;
+        try w.print("Context fill: {d}/{d} tokens ({d}%), system_prompt_bytes={d}\n", .{ est, win, pct, self.last_system_prompt_bytes });
+    }
     try w.print("{s}: {d} available\n", .{ tools_label, self.tools.len });
     try w.print("{s}: {s}\n", .{ thinking_label, self.reasoning_effort orelse "off" });
     try w.print("{s}: {s}\n", .{ verbose_label, self.verbose_level.toSlice() });
@@ -5572,6 +5578,9 @@ pub fn handleSlashCommand(self: anytype, message: []const u8) !?[]const u8 {
         .tts => return try handleTtsCommand(self, cmd.arg),
         .stop => return try handleStopCommand(self),
         .compact => {
+            if (self.compactHistory("manual") catch false) {
+                return try self.allocator.dupe(u8, "Context compacted.");
+            }
             if (self.forceCompressHistory()) {
                 return try self.allocator.dupe(u8, "Context compacted.");
             }

@@ -216,6 +216,7 @@ pub const PromptContext = struct {
     profile_name: ?[]const u8 = null,
     profile_system_prompt: ?[]const u8 = null,
     active_skill_section: ?[]const u8 = null,
+    history_tools_enabled: bool = false,
 };
 
 /// Build a lightweight fingerprint for workspace prompt files.
@@ -895,80 +896,40 @@ fn appendSkillsSection(
 
     if (skill_list.len == 0) return;
 
-    var has_active = false;
-    var has_available = false;
-    for (skill_list) |skill| {
-        if (skill.always and skill.available) {
-            has_active = true;
-        } else {
-            has_available = true;
-        }
-    }
-
     try w.writeAll("## Skills\n\n");
     try w.writeAll(
-        \\You have access to user-installed skills that extend your capabilities.
-        \\Each skill provides domain-specific instructions you MUST follow when the skill is relevant to the task.
-        \\
+        \\Skills extend your capabilities. Each skill provides domain-specific instructions you MUST follow when the skill is relevant to the task.
+        \\Load a skill's full instructions with the `skill_read` tool by name before applying it.
+        \\Do NOT load a skill until the task matches its name or description; when multiple skills could match, load the most specific one first.
+        \\\\
+        \\<available_skills>
         \\
     );
-
-    if (has_active) {
-        try w.writeAll("### Active Skills\n\n");
-        try w.writeAll("These skills are fully loaded. Follow their instructions whenever relevant to the current task.\n\n");
-        for (skill_list) |skill| {
-            if (!skill.always or !skill.available) continue;
-            try w.print("#### Skill: {s}\n\n", .{skill.name});
-            if (skill.description.len > 0) {
-                try w.print("{s}\n\n", .{skill.description});
-            }
-            if (skill.instructions.len > 0) {
-                try w.writeAll(skill.instructions);
-                try w.writeAll("\n\n");
+    for (skill_list) |skill| {
+        try w.writeAll("  <skill>\n");
+        try w.writeAll("    <name>");
+        try writeXmlEscapedAttrValue(w, skill.name);
+        try w.writeAll("</name>\n");
+        if (skill.description.len > 0) {
+            try w.writeAll("    <description>");
+            try writeXmlEscapedAttrValue(w, skill.description);
+            try w.writeAll("</description>\n");
+        }
+        const skill_path = if (skill.path.len > 0) skill.path else workspace_dir;
+        try w.writeAll("    <location>");
+        try writeXmlEscapedAttrValue(w, skill_path);
+        try w.writeAll("/SKILL.md</location>\n");
+        if (!skill.available) {
+            try w.writeAll("    <available>false</available>\n");
+            if (skill.missing_deps.len > 0) {
+                try w.writeAll("    <missing>");
+                try writeXmlEscapedAttrValue(w, skill.missing_deps);
+                try w.writeAll("</missing>\n");
             }
         }
+        try w.writeAll("  </skill>\n");
     }
-
-    if (has_available) {
-        try w.writeAll("### Available Skills\n\n");
-        try w.writeAll(
-            \\These skills are installed but not preloaded. Use the file_read tool on a skill's <location> to load its full instructions.
-            \\
-            \\1. Do NOT load a skill's <location> until the task matches its name or description.
-            \\2. When multiple skills could match, load the most specific one first.
-            \\3. If a skill has <available>false</available>, do NOT attempt to load it. Instead, inform the user of the missing dependencies listed in <missing>.
-            \\
-            \\
-        );
-        try w.writeAll("<available_skills>\n");
-        for (skill_list) |skill| {
-            if (skill.always and skill.available) continue;
-
-            try w.writeAll("  <skill>\n");
-            try w.writeAll("    <name>");
-            try writeXmlEscapedAttrValue(w, skill.name);
-            try w.writeAll("</name>\n");
-            if (skill.description.len > 0) {
-                try w.writeAll("    <description>");
-                try writeXmlEscapedAttrValue(w, skill.description);
-                try w.writeAll("</description>\n");
-            }
-            const skill_path = if (skill.path.len > 0) skill.path else workspace_dir;
-            try w.writeAll("    <location>");
-            try writeXmlEscapedAttrValue(w, skill_path);
-            try w.writeAll("/SKILL.md</location>\n");
-            if (!skill.available) {
-                try w.writeAll("    <available>false</available>\n");
-                if (skill.missing_deps.len > 0) {
-                    try w.writeAll("    <missing>");
-                    try writeXmlEscapedAttrValue(w, skill.missing_deps);
-                    try w.writeAll("</missing>\n");
-                }
-            }
-            try w.writeAll("  </skill>\n");
-        }
-        try w.writeAll("</available_skills>\n\n");
-    }
+    try w.writeAll("</available_skills>\n\n");
 }
 
 /// Append a human-readable date/time section using configured timezone.
@@ -2276,7 +2237,7 @@ test "appendSkillsSection renders summary XML for always=false skill" {
     try std.testing.expect(std.mem.indexOf(u8, output, "<description>Greets the user</description>") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "<location>") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "SKILL.md</location>") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "file_read") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "skill_read") != null);
     // Preamble should be present but no full instructions header
     try std.testing.expect(std.mem.indexOf(u8, output, "## Skills") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "### Active Skills") == null);
@@ -2340,7 +2301,7 @@ test "appendSkillsSection supports markdown-only installed skill" {
     try std.testing.expect(std.mem.indexOf(u8, output, "md-only/SKILL.md</location>") != null);
 }
 
-test "appendSkillsSection renders full instructions for always=true skill" {
+test "appendSkillsSection lists always=true skills in available_skills XML without preloading bodies" {
     const allocator = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -2371,13 +2332,12 @@ test "appendSkillsSection renders full instructions for always=true skill" {
 
     buf = buf_writer.toArrayList();
     const output = buf.items;
-    // Full instructions should be in the output
+    // Skill bodies load on demand via skill_read, not in the fixed prompt.
     try std.testing.expect(std.mem.indexOf(u8, output, "## Skills") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "### Active Skills") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "#### Skill: commit") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "Always stage before committing.") != null);
-    // Should NOT appear in summary XML
-    try std.testing.expect(std.mem.indexOf(u8, output, "<available_skills>") == null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "skill_read") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "<available_skills>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "<name>commit</name>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "Always stage before committing.") == null);
 }
 
 test "appendSkillsSection renders mixed always=true and always=false" {
@@ -2419,15 +2379,13 @@ test "appendSkillsSection renders mixed always=true and always=false" {
 
     buf = buf_writer.toArrayList();
     const output = buf.items;
-    // Full skill should be in ## Skills section with active header
+    // Both skills render in <available_skills> XML; bodies are loaded via skill_read.
     try std.testing.expect(std.mem.indexOf(u8, output, "## Skills") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "### Active Skills") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "#### Skill: full-skill") != null);
-    try std.testing.expect(std.mem.indexOf(u8, output, "Full instructions here.") != null);
-    // Lazy skill should be in <available_skills> XML
     try std.testing.expect(std.mem.indexOf(u8, output, "<available_skills>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "<name>full-skill</name>") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "<name>lazy-skill</name>") != null);
     try std.testing.expect(std.mem.indexOf(u8, output, "SKILL.md</location>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, output, "Full instructions here.") == null);
 }
 
 test "appendSkillsSection renders unavailable skill with missing deps" {
@@ -2540,7 +2498,7 @@ test "installSkill end-to-end appears in buildSystemPrompt" {
     });
     defer allocator.free(prompt);
 
-    try std.testing.expect(std.mem.indexOf(u8, prompt, "### Available Skills") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "<available_skills>") != null);
     try std.testing.expect(std.mem.indexOf(u8, prompt, "<name>e2e-installed-skill</name>") != null);
     try std.testing.expect(std.mem.indexOf(u8, prompt, "<location>") != null);
     try std.testing.expect(std.mem.indexOf(u8, prompt, "source/SKILL.md</location>") != null);
@@ -2796,6 +2754,16 @@ fn renderCapabilitiesSection(allocator: std.mem.Allocator, raw_ctx: *const anyop
     return try allocator.dupe(u8, sec);
 }
 
+fn renderHistorySection(allocator: std.mem.Allocator, raw_ctx: *const anyopaque) !?[]u8 {
+    const ctx = sectionCtx(raw_ctx);
+    if (!ctx.history_tools_enabled) return null;
+    return try allocator.dupe(u8,
+        \\Older conversation entries compacted out of your active context are preserved in the durable transcript.
+        \\- Use `history_search` to find an earlier detail, file path, or decision.
+        \\- Use `history_read` with an entry id or seq to read the full entry.
+    );
+}
+
 /// Ordered section definitions for the Momo prompt.
 pub const prompt_section_defs = [_]sections_mod.SectionDef{
     .{ .key = "identity", .render = renderIdentitySection },
@@ -2813,6 +2781,7 @@ pub const prompt_section_defs = [_]sections_mod.SectionDef{
     .{ .key = "agent_profile", .render = renderAgentProfileSection },
     .{ .key = "active_skill", .tag = false, .render = renderActiveSkillSection },
     .{ .key = "capabilities", .tag = false, .render = renderCapabilitiesSection },
+    .{ .key = "history", .render = renderHistorySection },
 };
 
 /// Render the named section map for this prompt context.
@@ -2907,4 +2876,50 @@ test "prompt: telegram channel keeps choices and attachment sections" {
     try std.testing.expect(std.mem.indexOf(u8, tg, "<nc_choices>") != null);
     try std.testing.expect(std.mem.indexOf(u8, tg, "[FILE:") != null);
     try std.testing.expect(std.mem.indexOf(u8, tg, "NO_REPLY") != null);
+}
+
+test "skills: available_skills format" {
+    const allocator = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try @import("compat").fs.Dir.wrap(tmp.dir).makePath("skills/format-skill");
+    {
+        const f = try @import("compat").fs.Dir.wrap(tmp.dir).createFile("skills/format-skill/skill.json", .{});
+        defer f.close();
+        try f.writeAll("{\"name\": \"format-skill\", \"description\": \"Checks format\"}");
+    }
+    const base = try @import("compat").fs.Dir.wrap(tmp.dir).realpathAlloc(allocator, ".");
+    defer allocator.free(base);
+
+    const section = try buildSkillsSection(allocator, base, null);
+    defer allocator.free(section);
+
+    try std.testing.expect(std.mem.indexOf(u8, section, "<available_skills>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, section, "<name>format-skill</name>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, section, "<description>Checks format</description>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, section, "<location>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, section, "format-skill/SKILL.md</location>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, section, "skill_read") != null);
+}
+
+test "prompt: history section appears only when history tools enabled" {
+    const allocator = std.testing.allocator;
+    const with_history = try buildSectionsPrompt(allocator, .{
+        .workspace_dir = "/tmp/nonexistent-momo-history",
+        .model_name = "test-model",
+        .tools = &.{},
+        .history_tools_enabled = true,
+    });
+    defer allocator.free(with_history);
+    try std.testing.expect(std.mem.indexOf(u8, with_history, "history_search") != null);
+    try std.testing.expect(std.mem.indexOf(u8, with_history, "<history>") != null);
+
+    const without_history = try buildSectionsPrompt(allocator, .{
+        .workspace_dir = "/tmp/nonexistent-momo-history",
+        .model_name = "test-model",
+        .tools = &.{},
+        .history_tools_enabled = false,
+    });
+    defer allocator.free(without_history);
+    try std.testing.expect(std.mem.indexOf(u8, without_history, "<history>") == null);
 }
