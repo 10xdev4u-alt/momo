@@ -31,6 +31,8 @@ const outbound = @import("outbound.zig");
 const bootstrap_mod = @import("bootstrap/root.zig");
 const onboard = @import("onboard.zig");
 const streaming = @import("streaming.zig");
+const web_ui_events = @import("web_ui_events.zig");
+const web_ui_events_available = web_ui_events.enabled and @import("build_options").enable_channel_web;
 const ConversationContext = @import("agent/prompt.zig").ConversationContext;
 const buildConversationContext = @import("agent/prompt.zig").buildConversationContext;
 const thread_stacks = @import("thread_stacks.zig");
@@ -1042,6 +1044,25 @@ fn clearInboundProcessingIndicator(
     ch.stopTyping(target) catch {};
 }
 
+const WebUiSinkCtx = if (web_ui_events_available) struct {
+    web: *channels_mod.web.WebChannel,
+    target: []const u8,
+    usage: web_ui_events.Usage = .{},
+
+    fn emit(ctx_ptr: *anyopaque, event: web_ui_events.Event) void {
+        const self: *@This() = @ptrCast(@alignCast(ctx_ptr));
+        switch (event) {
+            .usage => |u| {
+                self.usage.prompt_tokens += u.prompt_tokens;
+                self.usage.completion_tokens += u.completion_tokens;
+                self.usage.total_tokens += u.total_tokens;
+                self.usage.cost_usd += u.cost_usd;
+            },
+            else => self.web.emitEvent(self.target, event),
+        }
+    }
+} else struct {};
+
 const StreamingOutboundCtx = struct {
     allocator: std.mem.Allocator,
     event_bus: *bus_mod.Bus,
@@ -1346,6 +1367,24 @@ fn processInboundMessage(
         defer channels_mod.max.setInteractiveOwnerContext(null);
     }
 
+    var web_ui_ctx: WebUiSinkCtx = .{};
+    var web_ui_active: bool = false;
+    if (comptime web_ui_events_available) {
+        if (outbound_channel) |channel| {
+            if (std.mem.eql(u8, channel.name(), "web")) {
+                web_ui_ctx = .{
+                    .web = @ptrCast(@alignCast(channel.ptr)),
+                    .target = routing_plan.outbound_chat_id,
+                };
+                web_ui_events.setActive(.{ .ctx = @ptrCast(&web_ui_ctx), .emit = WebUiSinkCtx.emit });
+                web_ui_active = true;
+            }
+        }
+    }
+    defer if (comptime web_ui_events_available) {
+        if (web_ui_active) web_ui_events.clearActive();
+    };
+
     const reply = runtime.session_mgr.processMessageStreaming(
         routing_plan.session_key,
         msg.content,
@@ -1374,6 +1413,14 @@ fn processInboundMessage(
         return;
     };
     defer allocator.free(reply);
+
+    if (comptime web_ui_events_available) {
+        if (web_ui_active and (web_ui_ctx.usage.total_tokens > 0 or web_ui_ctx.usage.prompt_tokens > 0 or
+            web_ui_ctx.usage.completion_tokens > 0 or web_ui_ctx.usage.cost_usd > 0))
+        {
+            web_ui_ctx.web.addPendingUsage(web_ui_ctx.target, web_ui_ctx.usage);
+        }
+    }
 
     if ((parsed_meta.fields.replace_message orelse false) and parsed_meta.fields.message_id != null) {
         if (outbound_channel) |channel| {

@@ -35,6 +35,7 @@ const verbose_mod = @import("../verbose.zig");
 const cost_mod = @import("../cost.zig");
 pub const errors = @import("errors.zig");
 const turn_persistence = @import("turn_persistence.zig");
+const web_ui_events = @import("../web_ui_events.zig");
 
 const cache = memory_mod.cache;
 pub const dispatcher = @import("dispatcher.zig");
@@ -65,6 +66,12 @@ pub fn estimate_text_tokens(text: []const u8) u32 {
 
 /// Serializes policy rate tracking across parallel tool workers.
 var policy_action_mu: std_compat.sync.Mutex = .{};
+
+fn emitWebUiEvent(event: web_ui_events.Event) void {
+    if (comptime web_ui_events.enabled) {
+        if (web_ui_events.active()) |sink| sink.emitEvent(event);
+    }
+}
 
 fn isValidJsonObjectText(text: []const u8) bool {
     const trimmed = std.mem.trim(u8, text, " \t\r\n");
@@ -3139,6 +3146,15 @@ pub const Agent = struct {
             }
             self.logLlmResponse(iteration + 1, response_attempt, &response);
 
+            if (comptime web_ui_events.enabled) {
+                if (response.reasoning_content) |reasoning| {
+                    if (reasoning.len > 0) {
+                        const safe_reasoning = self.diagnosticText(arena, reasoning);
+                        emitWebUiEvent(.{ .assistant_thinking = .{ .content = safe_reasoning } });
+                    }
+                }
+            }
+
             const duration_ms: u64 = @as(u64, @intCast(@max(0, std_compat.time.milliTimestamp() - timer_start)));
 
             const response_text = response.contentOrEmpty();
@@ -3159,6 +3175,15 @@ pub const Agent = struct {
 
             self.total_tokens += normalized_usage.total_tokens;
             self.total_cost_usd += cost_mod.TokenUsage.fromProviders(turn_model_name, normalized_usage).cost();
+            if (comptime web_ui_events.enabled) {
+                const usage_cost = cost_mod.TokenUsage.fromProviders(turn_model_name, normalized_usage).cost();
+                emitWebUiEvent(.{ .usage = .{
+                    .prompt_tokens = normalized_usage.prompt_tokens,
+                    .completion_tokens = normalized_usage.completion_tokens,
+                    .total_tokens = normalized_usage.total_tokens,
+                    .cost_usd = usage_cost,
+                } });
+            }
             self.last_turn_usage = normalized_usage;
             if (normalized_usage.total_tokens > 0) {
                 const usage_metric = observability.ObserverMetric{ .tokens_used = normalized_usage.total_tokens };
@@ -3513,6 +3538,13 @@ pub const Agent = struct {
                     }
                 }
                 for (parsed_calls, 0..) |call, idx| {
+                    if (comptime web_ui_events.enabled) {
+                        emitWebUiEvent(.{ .tool_call = .{
+                            .id = call.tool_call_id,
+                            .name = call.name,
+                            .arguments_json = call.arguments_json,
+                        } });
+                    }
                     if (skip[idx]) continue;
                     if (self.log_tool_calls) {
                         log.info(
@@ -3586,6 +3618,16 @@ pub const Agent = struct {
                     };
                     rememberToolCallResultInTurn(self.allocator, &seen_tool_call_results, call, result);
                     self.persistCompletedToolResult(arena, call, result);
+                    if (comptime web_ui_events.enabled) {
+                        const safe_output = self.safeToolDiagnosticText(arena, result.output);
+                        emitWebUiEvent(.{ .tool_result = .{
+                            .id = call.tool_call_id,
+                            .name = call.name,
+                            .ok = result.success,
+                            .output = safe_output,
+                            .duration_ms = 0,
+                        } });
+                    }
                     if (self.log_tool_calls) {
                         log.info(
                             "tool-call done session=0x{x} index={d} name={s} success={} duration_ms=0",
@@ -3634,6 +3676,13 @@ pub const Agent = struct {
                 if (self.progress_callback) |cb| {
                     if (self.progress_ctx) |pctx| cb(pctx, .{ .text = call.name });
                 }
+                if (comptime web_ui_events.enabled) {
+                    emitWebUiEvent(.{ .tool_call = .{
+                        .id = call.tool_call_id,
+                        .name = call.name,
+                        .arguments_json = call.arguments_json,
+                    } });
+                }
 
                 const tool_timer = std_compat.time.milliTimestamp();
                 const result = blk: {
@@ -3659,6 +3708,17 @@ pub const Agent = struct {
                     break :blk executed_result;
                 };
                 const tool_duration: u64 = @as(u64, @intCast(@max(0, std_compat.time.milliTimestamp() - tool_timer)));
+
+                if (comptime web_ui_events.enabled) {
+                    const safe_output = self.safeToolDiagnosticText(arena, result.output);
+                    emitWebUiEvent(.{ .tool_result = .{
+                        .id = call.tool_call_id,
+                        .name = call.name,
+                        .ok = result.success,
+                        .output = safe_output,
+                        .duration_ms = tool_duration,
+                    } });
+                }
 
                 if (self.log_tool_calls) {
                     log.info(
@@ -4201,6 +4261,21 @@ pub const Agent = struct {
 
                 if (isExecToolName(call.name)) {
                     if (self.execBlockMessage(args)) |msg| {
+                        if (comptime web_ui_events.enabled) {
+                            if (std.mem.indexOf(u8, msg, "approval required") != null) {
+                                if (self.pending_exec_command) |pending_cmd| {
+                                    const approval_id = std.fmt.allocPrint(tool_allocator, "{d}", .{self.pending_exec_id}) catch null;
+                                    const approval_action = std.fmt.allocPrint(tool_allocator, "shell: {s}", .{pending_cmd}) catch null;
+                                    if (approval_id != null and approval_action != null) {
+                                        emitWebUiEvent(.{ .approval_request = .{
+                                            .id = approval_id,
+                                            .action = approval_action.?,
+                                            .reason = msg,
+                                        } });
+                                    }
+                                }
+                            }
+                        }
                         return .{
                             .name = call.name,
                             .output = msg,
@@ -8764,6 +8839,38 @@ test "exec ask always registers pending approval from tool path" {
     const cmd_resp = (try agent.handleSlashCommand("/exec ask=always")).?;
     defer allocator.free(cmd_resp);
 
+    const Capture = struct {
+        approval_id: ?[]u8 = null,
+        approval_action: ?[]u8 = null,
+        approval_reason: ?[]u8 = null,
+
+        fn emit(ctx: *anyopaque, event: web_ui_events.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            switch (event) {
+                .approval_request => |e| {
+                    if (self.approval_id) |v| std.testing.allocator.free(v);
+                    if (self.approval_action) |v| std.testing.allocator.free(v);
+                    if (self.approval_reason) |v| std.testing.allocator.free(v);
+                    self.approval_id = std.testing.allocator.dupe(u8, e.id orelse "") catch null;
+                    self.approval_action = std.testing.allocator.dupe(u8, e.action) catch null;
+                    self.approval_reason = std.testing.allocator.dupe(u8, e.reason orelse "") catch null;
+                },
+                else => {},
+            }
+        }
+
+        fn deinit(self: *@This()) void {
+            if (self.approval_id) |v| std.testing.allocator.free(v);
+            if (self.approval_action) |v| std.testing.allocator.free(v);
+            if (self.approval_reason) |v| std.testing.allocator.free(v);
+        }
+    };
+
+    var capture = Capture{};
+    defer capture.deinit();
+    web_ui_events.setActive(.{ .ctx = @ptrCast(&capture), .emit = Capture.emit });
+    defer web_ui_events.clearActive();
+
     const call = ParsedToolCall{
         .name = "shell",
         .arguments_json = "{\"command\":\"echo hello\"}",
@@ -8775,6 +8882,11 @@ test "exec ask always registers pending approval from tool path" {
     try std.testing.expect(std.mem.indexOf(u8, result.output, "approval required") != null);
     try std.testing.expect(agent.pending_exec_command != null);
     try std.testing.expectEqualStrings("echo hello", agent.pending_exec_command.?);
+    try std.testing.expect(capture.approval_action != null);
+    try std.testing.expectEqualStrings("shell: echo hello", capture.approval_action.?);
+    try std.testing.expect(capture.approval_id != null);
+    try std.testing.expect(capture.approval_reason != null);
+    try std.testing.expect(std.mem.indexOf(u8, capture.approval_reason.?, "approval required") != null);
 }
 
 test "slash additional commands are handled" {
@@ -14286,4 +14398,162 @@ test "abort: cancels active tool round" {
     try std.testing.expect(!second_ran.load(.acquire));
     try std.testing.expectEqual(@as(usize, 1), provider_state.call_count);
     try std.testing.expect(std.mem.indexOf(u8, response, "Interrupted by /stop") != null);
+}
+
+test "web UI events emit thinking, tool_call, tool_result and usage" {
+    const Capture = struct {
+        events: std.ArrayListUnmanaged([]u8) = .empty,
+
+        fn emit(ctx: *anyopaque, event: web_ui_events.Event) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const owned: []u8 = switch (event) {
+                .tool_call => |e| std.fmt.allocPrint(std.testing.allocator, "tool_call:{s}:{s}:{s}", .{ e.id orelse "", e.name, e.arguments_json }) catch return,
+                .tool_result => |e| std.fmt.allocPrint(std.testing.allocator, "tool_result:{s}:{s}:{s}:{s}", .{ e.id orelse "", e.name, if (e.ok) "ok" else "error", e.output }) catch return,
+                .assistant_thinking => |e| std.fmt.allocPrint(std.testing.allocator, "thinking:{s}", .{e.content}) catch return,
+                .usage => |u| std.fmt.allocPrint(std.testing.allocator, "usage:{d}:{d}:{d}", .{ u.prompt_tokens, u.completion_tokens, u.total_tokens }) catch return,
+                .approval_request => |e| std.fmt.allocPrint(std.testing.allocator, "approval:{s}:{s}", .{ e.id orelse "", e.action }) catch return,
+            };
+            self.events.append(std.testing.allocator, owned) catch {
+                std.testing.allocator.free(owned);
+            };
+        }
+
+        fn deinit(self: *@This()) void {
+            for (self.events.items) |e| std.testing.allocator.free(e);
+            self.events.deinit(std.testing.allocator);
+        }
+
+        fn contains(self: *const @This(), needle: []const u8) bool {
+            for (self.events.items) |e| {
+                if (std.mem.indexOf(u8, e, needle) != null) return true;
+            }
+            return false;
+        }
+    };
+
+    const ProbeTool = struct {
+        const Self = @This();
+        count: *usize,
+        pub const tool_name = "probe";
+        pub const tool_description = "probe";
+        pub const tool_params =
+            \\{"type":"object","properties":{"value":{"type":"number"}},"required":["value"]}
+        ;
+        pub const vtable = tools_mod.ToolVTable(Self);
+
+        fn tool(self: *Self) Tool {
+            return .{ .ptr = @ptrCast(self), .vtable = &vtable };
+        }
+
+        pub fn execute(self: *Self, _: std.mem.Allocator, _: tools_mod.JsonObjectMap) !tools_mod.ToolResult {
+            self.count.* += 1;
+            return .{ .success = true, .output = "probe ok" };
+        }
+    };
+
+    const UiProvider = struct {
+        const Self = @This();
+        call_count: usize = 0,
+
+        fn chatWithSystem(_: *anyopaque, allocator_: std.mem.Allocator, _: ?[]const u8, _: []const u8, _: []const u8, _: f64) anyerror![]const u8 {
+            return allocator_.dupe(u8, "");
+        }
+
+        fn chat(ptr: *anyopaque, allocator_: std.mem.Allocator, _: providers.ChatRequest, _: []const u8, _: f64) anyerror!providers.ChatResponse {
+            const self: *Self = @ptrCast(@alignCast(ptr));
+            self.call_count += 1;
+            if (self.call_count == 1) {
+                const tool_calls = try allocator_.alloc(providers.ToolCall, 1);
+                tool_calls[0] = .{
+                    .id = try allocator_.dupe(u8, "call-ui-1"),
+                    .name = try allocator_.dupe(u8, "probe"),
+                    .arguments = try allocator_.dupe(u8, "{\"value\":1}"),
+                };
+                return .{
+                    .content = try allocator_.dupe(u8, ""),
+                    .reasoning_content = try allocator_.dupe(u8, "checking the value"),
+                    .tool_calls = tool_calls,
+                    .usage = .{ .prompt_tokens = 10, .completion_tokens = 5, .total_tokens = 15 },
+                    .model = try allocator_.dupe(u8, "test-model"),
+                };
+            }
+            return .{
+                .content = try allocator_.dupe(u8, "done"),
+                .tool_calls = &.{},
+                .usage = .{ .prompt_tokens = 20, .completion_tokens = 3, .total_tokens = 23 },
+                .model = try allocator_.dupe(u8, "test-model"),
+            };
+        }
+
+        fn supportsNativeTools(_: *anyopaque) bool {
+            return true;
+        }
+        fn getTraceId(_: *anyopaque) ?[32]u8 {
+            return null;
+        }
+        fn setTraceId(_: *anyopaque, _: [32]u8) void {}
+        fn getName(_: *anyopaque) []const u8 {
+            return "ui-provider";
+        }
+        fn deinitFn(_: *anyopaque) void {}
+    };
+
+    const allocator = std.testing.allocator;
+    var provider_state = UiProvider{};
+    const provider_vtable = Provider.VTable{
+        .chatWithSystem = UiProvider.chatWithSystem,
+        .chat = UiProvider.chat,
+        .supportsNativeTools = UiProvider.supportsNativeTools,
+        .getName = UiProvider.getName,
+        .deinit = UiProvider.deinitFn,
+    };
+    const provider = Provider{ .ptr = @ptrCast(&provider_state), .vtable = &provider_vtable };
+
+    var probe_count: usize = 0;
+    var probe_tool_impl = ProbeTool{ .count = &probe_count };
+    const tool_list = [_]Tool{probe_tool_impl.tool()};
+
+    var specs = try allocator.alloc(ToolSpec, tool_list.len);
+    for (tool_list, 0..) |t, i| {
+        specs[i] = .{
+            .name = t.name(),
+            .description = t.description(),
+            .parameters_json = t.parametersJson(),
+        };
+    }
+
+    var noop = observability.NoopObserver{};
+    var agent = Agent{
+        .allocator = allocator,
+        .provider = provider,
+        .tools = &tool_list,
+        .tool_specs = specs,
+        .mem = null,
+        .observer = noop.observer(),
+        .model_name = "test-model",
+        .temperature = 0.7,
+        .workspace_dir = "/tmp",
+        .max_tool_iterations = 5,
+        .max_history_messages = 50,
+        .auto_save = false,
+        .history = .empty,
+        .total_tokens = 0,
+        .has_system_prompt = false,
+    };
+    defer agent.deinit();
+
+    var capture = Capture{};
+    defer capture.deinit();
+    web_ui_events.setActive(.{ .ctx = @ptrCast(&capture), .emit = Capture.emit });
+    defer web_ui_events.clearActive();
+
+    const response = try agent.turn("run probe");
+    defer allocator.free(response);
+
+    try std.testing.expectEqualStrings("done", response);
+    try std.testing.expect(capture.contains("thinking:checking the value"));
+    try std.testing.expect(capture.contains("tool_call:call-ui-1:probe:{\"value\":1}"));
+    try std.testing.expect(capture.contains("tool_result:call-ui-1:probe:ok:probe ok"));
+    try std.testing.expect(capture.contains("usage:10:5:15"));
+    try std.testing.expect(capture.contains("usage:20:3:23"));
 }

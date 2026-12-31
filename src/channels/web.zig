@@ -11,6 +11,184 @@ const secret_crypto = @import("../security/secrets.zig");
 const websocket = @import("websocket");
 
 const log = std.log.scoped(.web);
+const web_ui_events = @import("../web_ui_events.zig");
+
+const UiPendingUsage = struct {
+    channel: usize,
+    target: []u8,
+    usage: web_ui_events.Usage,
+};
+
+const UiPendingUsageStore = if (web_ui_events.enabled) struct {
+    mu: std_compat.sync.Mutex = .{},
+    entries: std.ArrayListUnmanaged(UiPendingUsage) = .empty,
+
+    fn put(self: *@This(), allocator: std.mem.Allocator, channel: *const anyopaque, target: []const u8, usage: web_ui_events.Usage) void {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const key = @intFromPtr(channel);
+        for (self.entries.items) |*entry| {
+            if (entry.channel == key and std.mem.eql(u8, entry.target, target)) {
+                entry.usage = usage;
+                return;
+            }
+        }
+        const target_copy = allocator.dupe(u8, target) catch return;
+        self.entries.append(allocator, .{ .channel = key, .target = target_copy, .usage = usage }) catch {
+            allocator.free(target_copy);
+        };
+    }
+
+    fn take(self: *@This(), allocator: std.mem.Allocator, channel: *const anyopaque, target: []const u8) ?web_ui_events.Usage {
+        self.mu.lock();
+        defer self.mu.unlock();
+        const key = @intFromPtr(channel);
+        for (self.entries.items, 0..) |entry, i| {
+            if (entry.channel == key and std.mem.eql(u8, entry.target, target)) {
+                const removed = self.entries.orderedRemove(i);
+                allocator.free(removed.target);
+                if (self.entries.items.len == 0) {
+                    self.entries.deinit(allocator);
+                    self.entries = .empty;
+                }
+                return removed.usage;
+            }
+        }
+        return null;
+    }
+} else struct {};
+
+var ui_pending_usage_store: UiPendingUsageStore = .{};
+
+const MAX_UI_EVENT_FIELD_BYTES: usize = 24_000;
+
+fn truncateUiEventText(text: []const u8, max_bytes: usize) []const u8 {
+    if (text.len <= max_bytes) return text;
+    var end = max_bytes;
+    while (end > 0 and (text[end] & 0xC0) == 0x80) end -= 1;
+    return text[0..end];
+}
+
+fn isJsonObjectText(text: []const u8) bool {
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len < 2 or trimmed[0] != '{') return false;
+    const parsed = std.json.parseFromSlice(std.json.Value, std.heap.page_allocator, trimmed, .{}) catch return false;
+    defer parsed.deinit();
+    return parsed.value == .object;
+}
+
+fn writeUiUsageJson(w: *std.Io.Writer, usage: web_ui_events.Usage) !void {
+    const cost: f64 = if (std.math.isFinite(usage.cost_usd)) usage.cost_usd else 0;
+    try w.print("{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"cost_usd\":{d}}}", .{
+        usage.prompt_tokens,
+        usage.completion_tokens,
+        usage.total_tokens,
+        cost,
+    });
+}
+
+const FormattedUiEvent = struct {
+    event_type: []const u8,
+    payload: []u8,
+
+    fn deinit(self: *FormattedUiEvent, allocator: std.mem.Allocator) void {
+        allocator.free(self.payload);
+    }
+};
+
+fn formatUiEventPayload(allocator: std.mem.Allocator, event: web_ui_events.Event) !FormattedUiEvent {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    var buf_writer: std.Io.Writer.Allocating = .fromArrayList(allocator, &buf);
+    const w = &buf_writer.writer;
+
+    const event_type: []const u8 = switch (event) {
+        .tool_call => |e| blk: {
+            try w.writeAll("{\"name\":");
+            try root.appendJsonStringW(w, e.name);
+            if (e.id) |id| {
+                if (id.len > 0) {
+                    try w.writeAll(",\"id\":");
+                    try root.appendJsonStringW(w, id);
+                }
+            }
+            try w.writeAll(",\"arguments\":");
+            const raw_args = std.mem.trim(u8, e.arguments_json, " \t\r\n");
+            if (raw_args.len <= MAX_UI_EVENT_FIELD_BYTES and isJsonObjectText(raw_args)) {
+                try w.writeAll(raw_args);
+            } else {
+                try root.appendJsonStringW(w, truncateUiEventText(raw_args, MAX_UI_EVENT_FIELD_BYTES));
+            }
+            try w.writeByte('}');
+            break :blk "tool_call";
+        },
+        .tool_result => |e| blk: {
+            try w.writeAll("{\"name\":");
+            try root.appendJsonStringW(w, e.name);
+            if (e.id) |id| {
+                if (id.len > 0) {
+                    try w.writeAll(",\"id\":");
+                    try root.appendJsonStringW(w, id);
+                }
+            }
+            try w.writeAll(",\"ok\":");
+            try w.writeAll(if (e.ok) "true" else "false");
+            try w.writeAll(if (e.ok) ",\"result\":" else ",\"error\":");
+            try root.appendJsonStringW(w, truncateUiEventText(e.output, MAX_UI_EVENT_FIELD_BYTES));
+            try w.print(",\"duration_ms\":{d}}}", .{e.duration_ms});
+            break :blk "tool_result";
+        },
+        .assistant_thinking => |e| blk: {
+            try w.writeAll("{\"content\":");
+            try root.appendJsonStringW(w, truncateUiEventText(e.content, MAX_UI_EVENT_FIELD_BYTES));
+            try w.writeByte('}');
+            break :blk "assistant_thinking";
+        },
+        .approval_request => |e| blk: {
+            try w.writeAll("{\"action\":");
+            try root.appendJsonStringW(w, e.action);
+            if (e.id) |id| {
+                if (id.len > 0) {
+                    try w.writeAll(",\"id\":");
+                    try root.appendJsonStringW(w, id);
+                }
+            }
+            if (e.reason) |reason| {
+                try w.writeAll(",\"reason\":");
+                try root.appendJsonStringW(w, truncateUiEventText(reason, MAX_UI_EVENT_FIELD_BYTES));
+            }
+            try w.writeByte('}');
+            break :blk "approval_request";
+        },
+        .usage => |u| blk: {
+            try writeUiUsageJson(w, u);
+            break :blk "usage";
+        },
+    };
+
+    buf = buf_writer.toArrayList();
+    return .{
+        .event_type = event_type,
+        .payload = try buf.toOwnedSlice(allocator),
+    };
+}
+
+fn writeUiEventFramePlain(
+    w: *std.Io.Writer,
+    target: []const u8,
+    agent_id: []const u8,
+    event_type: []const u8,
+    payload_json: []const u8,
+) !void {
+    try w.writeAll("{\"v\":1,\"type\":");
+    try root.appendJsonStringW(w, event_type);
+    try w.writeAll(",\"session_id\":");
+    try root.appendJsonStringW(w, target);
+    try w.writeAll(",\"agent_id\":");
+    try root.appendJsonStringW(w, agent_id);
+    try w.writeAll(",\"payload\":");
+    try w.writeAll(payload_json);
+    try w.writeByte('}');
+}
 
 pub const WebChannel = struct {
     const MAX_E2E_PAYLOAD_BYTES: usize = 65_536;
@@ -1297,6 +1475,113 @@ pub const WebChannel = struct {
         self.deinitRelaySecurityState();
     }
 
+    pub fn emitEvent(self: *WebChannel, target: []const u8, event: web_ui_events.Event) void {
+        if (comptime !web_ui_events.enabled) return;
+        var formatted = formatUiEventPayload(self.allocator, event) catch return;
+        defer formatted.deinit(self.allocator);
+        self.sendUiEventJson(target, formatted.event_type, formatted.payload);
+    }
+
+    pub fn addPendingUsage(self: *WebChannel, target: []const u8, usage: web_ui_events.Usage) void {
+        if (comptime !web_ui_events.enabled) return;
+        ui_pending_usage_store.put(self.allocator, @ptrCast(self), target, usage);
+    }
+
+    fn takePendingUsage(self: *WebChannel, target: []const u8) ?web_ui_events.Usage {
+        if (comptime !web_ui_events.enabled) return null;
+        return ui_pending_usage_store.take(self.allocator, @ptrCast(self), target);
+    }
+
+    fn sendUiEventJson(self: *WebChannel, target: []const u8, event_type: []const u8, payload_json: []const u8) void {
+        if (comptime !web_ui_events.enabled) return;
+        const session_e2e = self.e2eSessionByChat(target);
+        if (self.transport == .relay and session_e2e == null and self.relay_e2e_required) return;
+
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer buf.deinit(self.allocator);
+        var buf_writer: std.Io.Writer.Allocating = .fromArrayList(self.allocator, &buf);
+        const w = &buf_writer.writer;
+
+        if (session_e2e) |session| {
+            const encrypted = self.encryptE2ePayload(session.key, payload_json) catch return;
+            defer self.allocator.free(encrypted.nonce_b64);
+            defer self.allocator.free(encrypted.ciphertext_b64);
+
+            w.writeAll("{\"v\":1,\"type\":") catch return;
+            root.appendJsonStringW(w, event_type) catch return;
+            w.writeAll(",\"session_id\":") catch return;
+            root.appendJsonStringW(w, target) catch return;
+            w.writeAll(",\"agent_id\":") catch return;
+            root.appendJsonStringW(w, self.account_id) catch return;
+            w.writeAll(",\"payload\":{\"e2e\":{\"alg\":") catch return;
+            root.appendJsonStringW(w, E2E_ALG) catch return;
+            w.writeAll(",\"nonce\":") catch return;
+            root.appendJsonStringW(w, encrypted.nonce_b64) catch return;
+            w.writeAll(",\"ciphertext\":") catch return;
+            root.appendJsonStringW(w, encrypted.ciphertext_b64) catch return;
+            w.writeAll("}}}") catch return;
+        } else {
+            writeUiEventFramePlain(w, target, self.account_id, event_type, payload_json) catch return;
+        }
+
+        buf = buf_writer.toArrayList();
+        self.sendOutboundEvent(target, buf.items);
+    }
+
+    fn handleApprovalResponse(
+        self: *WebChannel,
+        session_id: []const u8,
+        request_id: ?[]const u8,
+        payload_obj: ?std.json.ObjectMap,
+        obj: std.json.ObjectMap,
+    ) void {
+        if (comptime !web_ui_events.enabled) return;
+
+        const access_token = payloadStringField(payload_obj, "access_token") orelse eventStringField(obj, "access_token");
+        const auth_token = payloadStringField(payload_obj, "auth_token") orelse eventStringField(obj, "auth_token");
+
+        switch (self.message_auth_mode) {
+            .pairing => {
+                const ui_access_token = access_token orelse {
+                    self.sendRelayError(session_id, request_id, "unauthorized", "access_token is required");
+                    return;
+                };
+                var verified = self.verifyUiAccessToken(ui_access_token) orelse {
+                    self.sendRelayError(session_id, request_id, "unauthorized", "access_token is invalid or expired");
+                    return;
+                };
+                defer verified.deinit(self.allocator);
+            },
+            .token => {
+                const inbound_token = auth_token orelse access_token orelse {
+                    self.sendRelayError(session_id, request_id, "unauthorized", "auth_token is required");
+                    return;
+                };
+                if (!self.validateToken(inbound_token)) {
+                    self.sendRelayError(session_id, request_id, "unauthorized", "auth_token is invalid");
+                    return;
+                }
+            },
+            .invalid => {
+                self.sendRelayError(session_id, request_id, "invalid_configuration", "message_auth_mode is invalid");
+                return;
+            },
+        }
+
+        const approved = blk: {
+            if (payload_obj) |payload| {
+                if (payload.get("approved")) |value| {
+                    if (value == .bool) break :blk value.bool;
+                }
+            }
+            break :blk false;
+        };
+
+        var msg_buf: [128]u8 = undefined;
+        const content = std.fmt.bufPrint(&msg_buf, "/approve {s}", .{if (approved) "allow-once" else "deny"}) catch return;
+        self.publishInboundMessage("web-user", session_id, content, request_id);
+    }
+
     fn sendAssistantEvent(
         self: *WebChannel,
         target: []const u8,
@@ -1319,6 +1604,11 @@ pub const WebChannel = struct {
             .chunk => "assistant_chunk",
             .final => "assistant_final",
         };
+
+        const pending_usage: ?web_ui_events.Usage = if (comptime web_ui_events.enabled)
+            (if (stage == .final) self.takePendingUsage(target) else null)
+        else
+            null;
 
         try w.writeAll("{\"v\":1,\"type\":");
         try root.appendJsonStringW(w, event_type);
@@ -1348,10 +1638,25 @@ pub const WebChannel = struct {
             try root.appendJsonStringW(w, encrypted.nonce_b64);
             try w.writeAll(",\"ciphertext\":");
             try root.appendJsonStringW(w, encrypted.ciphertext_b64);
-            try w.writeAll("}}");
+            if (comptime web_ui_events.enabled) {
+                try w.writeByte('}');
+                if (pending_usage) |usage| {
+                    try w.writeAll(",\"usage\":");
+                    try writeUiUsageJson(w, usage);
+                }
+                try w.writeByte('}');
+            } else {
+                try w.writeAll("}}");
+            }
         } else {
             try w.writeAll("{\"content\":");
             try root.appendJsonStringW(w, message);
+            if (comptime web_ui_events.enabled) {
+                if (pending_usage) |usage| {
+                    try w.writeAll(",\"usage\":");
+                    try writeUiUsageJson(w, usage);
+                }
+            }
             try w.writeByte('}');
             try w.writeAll(",\"content\":");
             try root.appendJsonStringW(w, message);
@@ -1444,6 +1749,13 @@ pub const WebChannel = struct {
             }
             self.handleRelayPairingRequest(session_id, request_id, payload_obj);
             return;
+        }
+
+        if (comptime web_ui_events.enabled) {
+            if (std.mem.eql(u8, event_type, "approval_response")) {
+                self.handleApprovalResponse(session_id, request_id, payload_obj, obj);
+                return;
+            }
         }
 
         if (!std.mem.eql(u8, event_type, "user_message")) return;
@@ -2571,4 +2883,180 @@ test "WebChannel relay stop interrupts transport before any close write" {
     try std.testing.expect(ch.relay_client == null);
     var byte: [1]u8 = undefined;
     try std.testing.expectEqual(@as(usize, 0), try std.posix.read(sockets[1], &byte));
+}
+
+test "web UI event payloads match the Roam spec shapes" {
+    const allocator = std.testing.allocator;
+
+    var tool_call = try formatUiEventPayload(allocator, .{ .tool_call = .{
+        .id = "call-1",
+        .name = "edit",
+        .arguments_json = "{\"path\":\"src/main.ts\",\"old_string\":\"a\",\"new_string\":\"b\"}",
+    } });
+    defer tool_call.deinit(allocator);
+    try std.testing.expectEqualStrings("tool_call", tool_call.event_type);
+    {
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, tool_call.payload, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("edit", parsed.value.object.get("name").?.string);
+        try std.testing.expectEqualStrings("call-1", parsed.value.object.get("id").?.string);
+        try std.testing.expectEqualStrings("b", parsed.value.object.get("arguments").?.object.get("new_string").?.string);
+    }
+
+    var tool_result = try formatUiEventPayload(allocator, .{ .tool_result = .{
+        .id = "call-1",
+        .name = "edit",
+        .ok = true,
+        .output = "updated src/main.ts",
+        .duration_ms = 24,
+    } });
+    defer tool_result.deinit(allocator);
+    try std.testing.expectEqualStrings("tool_result", tool_result.event_type);
+    {
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, tool_result.payload, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("ok").?.bool);
+        try std.testing.expectEqualStrings("updated src/main.ts", parsed.value.object.get("result").?.string);
+        try std.testing.expectEqual(@as(i64, 24), parsed.value.object.get("duration_ms").?.integer);
+    }
+
+    var failed_result = try formatUiEventPayload(allocator, .{ .tool_result = .{
+        .name = "shell",
+        .ok = false,
+        .output = "denied",
+        .duration_ms = 1,
+    } });
+    defer failed_result.deinit(allocator);
+    {
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, failed_result.payload, .{});
+        defer parsed.deinit();
+        try std.testing.expect(!parsed.value.object.get("ok").?.bool);
+        try std.testing.expectEqualStrings("denied", parsed.value.object.get("error").?.string);
+    }
+
+    var thinking = try formatUiEventPayload(allocator, .{ .assistant_thinking = .{ .content = "thinking step" } });
+    defer thinking.deinit(allocator);
+    try std.testing.expectEqualStrings("assistant_thinking", thinking.event_type);
+    {
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, thinking.payload, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("thinking step", parsed.value.object.get("content").?.string);
+    }
+
+    var approval = try formatUiEventPayload(allocator, .{ .approval_request = .{
+        .id = "7",
+        .action = "shell: rm -rf build",
+        .reason = "Exec blocked: approval required.",
+    } });
+    defer approval.deinit(allocator);
+    try std.testing.expectEqualStrings("approval_request", approval.event_type);
+    {
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, approval.payload, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("shell: rm -rf build", parsed.value.object.get("action").?.string);
+        try std.testing.expectEqualStrings("7", parsed.value.object.get("id").?.string);
+    }
+
+    var usage = try formatUiEventPayload(allocator, .{ .usage = .{
+        .prompt_tokens = 1240,
+        .completion_tokens = 168,
+        .total_tokens = 1408,
+        .cost_usd = 0.00042,
+    } });
+    defer usage.deinit(allocator);
+    try std.testing.expectEqualStrings("usage", usage.event_type);
+    {
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, usage.payload, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(i64, 1240), parsed.value.object.get("prompt_tokens").?.integer);
+        try std.testing.expectEqual(@as(i64, 1408), parsed.value.object.get("total_tokens").?.integer);
+    }
+}
+
+test "web UI event frame is a v1 envelope with the payload inline" {
+    const allocator = std.testing.allocator;
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer buf.deinit(allocator);
+    var writer: std.Io.Writer.Allocating = .fromArrayList(allocator, &buf);
+    try writeUiEventFramePlain(&writer.writer, "sess-1", "web-main", "tool_call", "{\"name\":\"shell\"}");
+    buf = writer.toArrayList();
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, buf.items, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqual(@as(i64, 1), parsed.value.object.get("v").?.integer);
+    try std.testing.expectEqualStrings("tool_call", parsed.value.object.get("type").?.string);
+    try std.testing.expectEqualStrings("sess-1", parsed.value.object.get("session_id").?.string);
+    try std.testing.expectEqualStrings("web-main", parsed.value.object.get("agent_id").?.string);
+    try std.testing.expectEqualStrings("shell", parsed.value.object.get("payload").?.object.get("name").?.string);
+}
+
+test "WebChannel approval_response maps to the existing /approve path" {
+    const allocator = std.testing.allocator;
+    var ch = WebChannel.initFromConfig(allocator, .{
+        .account_id = "web-main",
+    });
+    defer ch.deinitRelaySecurityState();
+    try ch.initRelaySecurityState();
+    var bus = bus_mod.Bus.init();
+    ch.setBus(&bus);
+
+    const access_token = try ch.issueUiAccessToken("ui-1");
+    defer allocator.free(access_token);
+
+    var event_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer event_buf.deinit(allocator);
+    var event_writer: std.Io.Writer.Allocating = .fromArrayList(allocator, &event_buf);
+    const w = &event_writer.writer;
+    try w.writeAll("{\"v\":1,\"type\":\"approval_response\",\"session_id\":\"sess-approve\",\"request_id\":\"req-9\",\"payload\":{\"approved\":true,\"access_token\":");
+    try root.appendJsonStringW(w, access_token);
+    try w.writeAll("}}");
+    event_buf = event_writer.toArrayList();
+
+    ch.handleInboundEvent(event_buf.items, null);
+
+    try std.testing.expectEqual(@as(usize, 1), bus.inboundDepth());
+    const msg = bus.consumeInbound() orelse return error.TestUnexpectedResult;
+    defer msg.deinit(allocator);
+    try std.testing.expectEqualStrings("/approve allow-once", msg.content);
+    try std.testing.expectEqualStrings("web:web-main:direct:sess-approve", msg.session_key);
+
+    var deny_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer deny_buf.deinit(allocator);
+    var deny_writer: std.Io.Writer.Allocating = .fromArrayList(allocator, &deny_buf);
+    const dw = &deny_writer.writer;
+    try dw.writeAll("{\"v\":1,\"type\":\"approval_response\",\"session_id\":\"sess-approve\",\"payload\":{\"approved\":false,\"access_token\":");
+    try root.appendJsonStringW(dw, access_token);
+    try dw.writeAll("}}");
+    deny_buf = deny_writer.toArrayList();
+
+    ch.handleInboundEvent(deny_buf.items, null);
+    const deny_msg = bus.consumeInbound() orelse return error.TestUnexpectedResult;
+    defer deny_msg.deinit(allocator);
+    try std.testing.expectEqualStrings("/approve deny", deny_msg.content);
+}
+
+test "WebChannel approval_response rejects unauthenticated calls" {
+    const allocator = std.testing.allocator;
+    var ch = WebChannel.initFromConfig(allocator, .{
+        .account_id = "web-main",
+    });
+    defer ch.deinitRelaySecurityState();
+    try ch.initRelaySecurityState();
+    var bus = bus_mod.Bus.init();
+    ch.setBus(&bus);
+
+    ch.handleInboundEvent("{\"v\":1,\"type\":\"approval_response\",\"session_id\":\"sess-approve\",\"payload\":{\"approved\":true}}", null);
+    try std.testing.expectEqual(@as(usize, 0), bus.inboundDepth());
+}
+
+test "WebChannel pending usage is consumed once for the next final" {
+    const allocator = std.testing.allocator;
+    const ch = try allocator.create(WebChannel);
+    defer allocator.destroy(ch);
+    ch.* = WebChannel.initFromConfig(allocator, .{ .account_id = "web-main" });
+
+    ch.addPendingUsage("sess-usage", .{ .prompt_tokens = 5, .completion_tokens = 2, .total_tokens = 7, .cost_usd = 0.01 });
+    const taken = ch.takePendingUsage("sess-usage") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u64, 7), taken.total_tokens);
+    try std.testing.expect(ch.takePendingUsage("sess-usage") == null);
 }
