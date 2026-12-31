@@ -143,6 +143,26 @@ fn loadOrCreateProviderSessionId(store: memory_mod.SessionStore, allocator: std.
     return generated;
 }
 
+fn migrateLegacyMessagesToEntries(store: memory_mod.SessionStore, allocator: std.mem.Allocator, session_key: []const u8, entries: []const memory_mod.MessageEntry) void {
+    if (!store.supportsEntries()) return;
+    for (entries) |entry| {
+        if (memory_mod.isRuntimeCommandRole(entry.role)) continue;
+        if (std.mem.eql(u8, entry.role, "user")) {
+            if (turn_persistence.commitUserEntry(allocator, store, session_key, entry.content)) |id| allocator.free(id);
+        } else if (std.mem.eql(u8, entry.role, "assistant")) {
+            if (turn_persistence.commitAssistantEntry(allocator, store, session_key, .{ .text = entry.content })) |id| allocator.free(id);
+        }
+    }
+}
+
+fn replayLegacyRuntimeCommands(session: *Session, entries: []const memory_mod.MessageEntry) void {
+    for (entries) |entry| {
+        if (!memory_mod.isRuntimeCommandRole(entry.role)) continue;
+        const maybe_response = session.agent.handleSlashCommand(entry.content) catch null;
+        if (maybe_response) |response| session.agent.allocator.free(response);
+    }
+}
+
 fn estimateRestoredSessionTokens(entries: []const memory_mod.MessageEntry) u64 {
     var total: u64 = 0;
     for (entries) |entry| {
@@ -1481,6 +1501,9 @@ pub const SessionManager = struct {
                 }
             }
         }
+        // Transcript entries/tasks use the routed session key even when the
+        // memory namespace is scoped to the workspace profile.
+        agent.transcript_session_id = owned_key;
         if (self.config.diagnostics.token_usage_ledger_enabled or self.config.cost.enabled) {
             agent.usage_record_callback = usageRecordForwarder;
             agent.usage_record_ctx = @ptrCast(self);
@@ -1516,15 +1539,18 @@ pub const SessionManager = struct {
                 if (maybe_rows) |rows| {
                     defer memory_mod.freeSessionEntries(self.allocator, rows);
                     if (rows.len > 0) {
-                        if (turn_persistence.replayEntries(self.allocator, rows)) |state| {
+                        if (turn_persistence.replayEntries(self.allocator, rows)) |replayed| {
+                            var state = replayed;
+                            defer self.allocator.free(state.messages);
                             restored_from_entries = true;
                             entry_total_tokens = state.total_tokens;
+                            // Bound restored context without splitting tool call/result pairs.
+                            turn_persistence.boundReplayState(self.allocator, &state, session.agent.max_history_messages);
                             for (state.messages) |msg| {
                                 session.agent.history.append(self.allocator, msg) catch {
                                     msg.deinit(self.allocator);
                                 };
                             }
-                            self.allocator.free(state.messages);
                         } else |_| {}
                     }
                 }
@@ -1536,6 +1562,9 @@ pub const SessionManager = struct {
                     defer memory_mod.freeMessages(self.allocator, entries);
                     if (entries.len > 0) {
                         restorePersistedSessionState(session, entries);
+                        // One-time migration: import the legacy text prefix into
+                        // the durable entry log so future opens restore the full session.
+                        migrateLegacyMessagesToEntries(store, self.allocator, session_key, entries);
                     }
                     if (try store.loadUsage(session_key)) |total_tokens| {
                         session.agent.total_tokens = total_tokens;
@@ -1548,6 +1577,12 @@ pub const SessionManager = struct {
                     session.agent.total_tokens = total_tokens;
                 } else if (entry_total_tokens > 0) {
                     session.agent.total_tokens = entry_total_tokens;
+                }
+                // Runtime command rows live only in the legacy table; replay them
+                // without re-adding legacy conversation messages.
+                if (store.loadMessages(self.allocator, session_key) catch null) |legacy| {
+                    defer memory_mod.freeMessages(self.allocator, legacy);
+                    replayLegacyRuntimeCommands(session, legacy);
                 }
             }
 

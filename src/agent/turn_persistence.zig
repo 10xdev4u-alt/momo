@@ -29,7 +29,6 @@ pub fn persistTurn(
     if (turn_input.clear_session) {
         store.clearMessages(session_key) catch {};
         store.clearAutoSaved(session_key) catch {};
-        store.clearEntries(session_key) catch {};
     }
 
     if (commands.persistedRuntimeCommand(content)) |runtime_command| {
@@ -435,6 +434,15 @@ pub fn replayEntries(allocator: std.mem.Allocator, entries: []const memory_mod.S
     }
     var total_tokens: u64 = 0;
 
+    var pending: std.ArrayListUnmanaged(PendingCall) = .empty;
+    defer {
+        for (pending.items) |p| {
+            allocator.free(p.id);
+            allocator.free(p.name);
+        }
+        pending.deinit(allocator);
+    }
+
     if (summary_text) |sum| {
         const wrapped = try std.fmt.allocPrint(allocator, "<summary>\n{s}\n</summary>", .{sum});
         try messages.append(allocator, .{ .role = .user, .content = wrapped });
@@ -448,6 +456,24 @@ pub fn replayEntries(allocator: std.mem.Allocator, entries: []const memory_mod.S
         defer parsed.deinit();
         if (parsed.value != .object) continue;
         const obj = parsed.value.object;
+
+        // Unanswered tool calls must be closed immediately after their assistant
+        // entry; flush synthetic interrupted results before any later entry.
+        if (pending.items.len > 0) {
+            var matched_pending = false;
+            if (std.mem.eql(u8, e.kind, "tool_result")) {
+                if (obj.get("tool_call_id")) |id_val| {
+                    if (id_val == .string) {
+                        for (pending.items) |p| {
+                            if (std.mem.eql(u8, p.id, id_val.string)) matched_pending = true;
+                        }
+                    }
+                }
+            }
+            if (!matched_pending) {
+                try flushPendingInterrupted(allocator, &messages, &pending);
+            }
+        }
 
         if (std.mem.eql(u8, e.kind, "user")) {
             const text = (jsonString(allocator, obj, "text") catch null) orelse try allocator.dupe(u8, "");
@@ -484,16 +510,38 @@ pub fn replayEntries(allocator: std.mem.Allocator, entries: []const memory_mod.S
                     total_tokens += parseIntField(usage_val.object, "total_tokens");
                 }
             }
+            const owned_calls = try calls.toOwnedSlice(allocator);
+            const owned_blocks = try blocks.toOwnedSlice(allocator);
             try messages.append(allocator, .{
                 .role = .assistant,
                 .content = text,
-                .tool_calls = try calls.toOwnedSlice(allocator),
-                .reasoning_blocks = try blocks.toOwnedSlice(allocator),
+                .tool_calls = owned_calls,
+                .reasoning_blocks = owned_blocks,
             });
+            for (owned_calls) |call| {
+                if (call.id.len == 0) continue;
+                const id_copy = try allocator.dupe(u8, call.id);
+                errdefer allocator.free(id_copy);
+                const name_copy = try allocator.dupe(u8, call.name);
+                errdefer allocator.free(name_copy);
+                try pending.append(allocator, .{ .id = id_copy, .name = name_copy });
+            }
         } else if (std.mem.eql(u8, e.kind, "tool_result")) {
             const call_id = jsonString(allocator, obj, "tool_call_id") catch null;
             const name = jsonString(allocator, obj, "name") catch null;
             const output = (jsonString(allocator, obj, "output") catch null) orelse try allocator.dupe(u8, "");
+            if (call_id) |cid| {
+                var pi: usize = 0;
+                while (pi < pending.items.len) {
+                    if (std.mem.eql(u8, pending.items[pi].id, cid)) {
+                        const removed = pending.orderedRemove(pi);
+                        allocator.free(removed.id);
+                        allocator.free(removed.name);
+                    } else {
+                        pi += 1;
+                    }
+                }
+            }
             try messages.append(allocator, .{
                 .role = .tool,
                 .content = output,
@@ -502,8 +550,43 @@ pub fn replayEntries(allocator: std.mem.Allocator, entries: []const memory_mod.S
             });
         }
     }
+    if (pending.items.len > 0) {
+        try flushPendingInterrupted(allocator, &messages, &pending);
+    }
 
     return .{ .messages = try messages.toOwnedSlice(allocator), .total_tokens = total_tokens };
+}
+
+fn flushPendingInterrupted(allocator: std.mem.Allocator, messages: *std.ArrayListUnmanaged(Agent.OwnedMessage), pending: *std.ArrayListUnmanaged(PendingCall)) !void {
+    for (pending.items) |p| {
+        try messages.append(allocator, .{
+            .role = .tool,
+            .content = try allocator.dupe(u8, "Interrupted: process exited before the tool result was recorded"),
+            .tool_call_id = try allocator.dupe(u8, p.id),
+            .name = try allocator.dupe(u8, p.name),
+        });
+        allocator.free(p.id);
+        allocator.free(p.name);
+    }
+    pending.clearRetainingCapacity();
+}
+
+/// Cap a replayed history to roughly `max_messages`, cutting only at safe
+/// group boundaries (never between an assistant tool call and its results).
+pub fn boundReplayState(allocator: std.mem.Allocator, state: *ReplayState, max_messages: usize) void {
+    if (max_messages == 0) return;
+    var start: usize = 0;
+    while (state.messages.len - start > max_messages) {
+        var next = start + 1;
+        while (next < state.messages.len and state.messages[next].role == .tool) : (next += 1) {}
+        if (next >= state.messages.len) break;
+        for (state.messages[start..next]) |msg| msg.deinit(allocator);
+        start = next;
+    }
+    if (start == 0) return;
+    const remaining = state.messages.len - start;
+    std.mem.copyForwards(Agent.OwnedMessage, state.messages[0..remaining], state.messages[start..]);
+    state.messages = allocator.realloc(state.messages, remaining) catch state.messages;
 }
 
 const PendingCall = struct { id: []const u8, name: []const u8 };
@@ -516,9 +599,8 @@ pub fn recoverInterruptedTasks(store: memory_mod.SessionStore, allocator: std.me
     if (!store.supportsEntries()) return false;
     const tasks = store.listTasks(allocator, session_key, "running") catch return false;
     defer memory_mod.freeSessionTasks(allocator, tasks);
-    if (tasks.len == 0) return false;
 
-    const entries = store.loadEntries(allocator, session_key) catch return true;
+    const entries = store.loadEntries(allocator, session_key) catch return tasks.len > 0;
     defer memory_mod.freeSessionEntries(allocator, entries);
 
     var pending: std.ArrayListUnmanaged(PendingCall) = .empty;
@@ -578,16 +660,21 @@ pub fn recoverInterruptedTasks(store: memory_mod.SessionStore, allocator: std.me
         }
     }
 
+    var recovered = false;
     for (pending.items) |p| {
-        if (commitToolResultEntry(allocator, store, session_key, p.id, p.name, "Interrupted: process exited before the tool result was recorded", true)) |entry_id| allocator.free(entry_id);
+        if (commitToolResultEntry(allocator, store, session_key, p.id, p.name, "Interrupted: process exited before the tool result was recorded", true)) |entry_id| {
+            allocator.free(entry_id);
+            recovered = true;
+        }
     }
 
     for (tasks) |task| {
         const next_restarts = task.restarts + 1;
         const state: []const u8 = if (next_restarts >= MAX_TASK_RESTARTS) "failed" else "interrupted";
         store.updateTask(task.id, state, task.checkpoint_json, next_restarts) catch {};
+        recovered = true;
     }
-    return true;
+    return recovered;
 }
 
 /// Generate a UUIDv7-shaped id for entries/tasks/documents. Caller owns it.

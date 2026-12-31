@@ -1118,36 +1118,27 @@ pub const SqliteMemory = struct {
         const id = try newEntryId(self.allocator);
         errdefer self.allocator.free(id);
 
-        var seq: u64 = 1;
-        {
-            var seq_stmt: ?*c.sqlite3_stmt = null;
-            const seq_sql = "SELECT COALESCE(MAX(seq), 0) + 1 FROM session_entries WHERE session_id = ?1";
-            if (c.sqlite3_prepare_v2(self.db, seq_sql, -1, &seq_stmt, null) != c.SQLITE_OK) return error.PrepareFailed;
-            defer _ = c.sqlite3_finalize(seq_stmt);
-            _ = c.sqlite3_bind_text(seq_stmt, 1, session_id.ptr, @intCast(session_id.len), SQLITE_STATIC);
-            if (c.sqlite3_step(seq_stmt) == c.SQLITE_ROW) {
-                const value = c.sqlite3_column_int64(seq_stmt, 0);
-                if (value > 0) seq = @intCast(value);
-            }
-        }
-
+        // Atomic append: sequence calculation and insert are a single SQL
+        // statement, so concurrent turns for one session cannot collide on seq.
         const sql =
             "INSERT INTO session_entries (id, session_id, seq, kind, origin_node_id, sender_json, data_json) " ++
-            "VALUES (?1, ?2, ?3, ?4, '', ?5, ?6)";
+            "VALUES (?1, ?2, (SELECT COALESCE(MAX(seq), 0) + 1 FROM session_entries WHERE session_id = ?2), ?3, '', ?4, ?5) " ++
+            "RETURNING seq";
         var stmt: ?*c.sqlite3_stmt = null;
         if (c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null) != c.SQLITE_OK) return error.PrepareFailed;
         defer _ = c.sqlite3_finalize(stmt);
         _ = c.sqlite3_bind_text(stmt, 1, id.ptr, @intCast(id.len), SQLITE_STATIC);
         _ = c.sqlite3_bind_text(stmt, 2, session_id.ptr, @intCast(session_id.len), SQLITE_STATIC);
-        _ = c.sqlite3_bind_int64(stmt, 3, @intCast(seq));
-        _ = c.sqlite3_bind_text(stmt, 4, kind.ptr, @intCast(kind.len), SQLITE_STATIC);
+        _ = c.sqlite3_bind_text(stmt, 3, kind.ptr, @intCast(kind.len), SQLITE_STATIC);
         if (sender_json) |sender| {
-            _ = c.sqlite3_bind_text(stmt, 5, sender.ptr, @intCast(sender.len), SQLITE_STATIC);
+            _ = c.sqlite3_bind_text(stmt, 4, sender.ptr, @intCast(sender.len), SQLITE_STATIC);
         } else {
-            _ = c.sqlite3_bind_null(stmt, 5);
+            _ = c.sqlite3_bind_null(stmt, 4);
         }
-        _ = c.sqlite3_bind_text(stmt, 6, data_json.ptr, @intCast(data_json.len), SQLITE_STATIC);
-        if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.StepFailed;
+        _ = c.sqlite3_bind_text(stmt, 5, data_json.ptr, @intCast(data_json.len), SQLITE_STATIC);
+        if (c.sqlite3_step(stmt) != c.SQLITE_ROW) return error.StepFailed;
+        const seq_val = c.sqlite3_column_int64(stmt, 0);
+        const seq: u64 = if (seq_val > 0) @intCast(seq_val) else 1;
 
         return .{
             .id = id,

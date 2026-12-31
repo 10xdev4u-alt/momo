@@ -245,6 +245,7 @@ const StreamPersistCtx = struct {
     allocator: std.mem.Allocator,
     store: ?memory_mod.SessionStore,
     session_key: ?[]const u8,
+    redactor: ?*redaction.Redactor = null,
     user_cb: providers.StreamCallback,
     user_ctx: *anyopaque,
     buf: std.ArrayListUnmanaged(u8) = .empty,
@@ -263,7 +264,13 @@ const StreamPersistCtx = struct {
 
     fn flush(self: *StreamPersistCtx) void {
         if (self.buf.items.len == 0) return;
-        const entry = turn_persistence.AssistantEntry{ .text = self.buf.items, .partial = true };
+        var redacted: ?[]u8 = null;
+        defer if (redacted) |r| self.allocator.free(r);
+        if (self.redactor) |r| {
+            redacted = r.redact(self.allocator, self.buf.items) catch null;
+        }
+        const text = redacted orelse self.buf.items;
+        const entry = turn_persistence.AssistantEntry{ .text = text, .partial = true };
         if (self.entry_id) |id| {
             turn_persistence.updateAssistantEntry(self.allocator, self.store, id, entry);
         } else {
@@ -563,6 +570,8 @@ pub const Agent = struct {
     /// Stable per-session provider identity for prompt caching / provider session state.
     provider_session_id: ?[]const u8 = null,
     provider_session_id_owned: bool = false,
+    /// Per-session transcript key (borrowed); falls back to memory_session_id.
+    transcript_session_id: ?[]const u8 = null,
     /// Optional progress hint callback. When set, called on tool_call_start events.
     progress_callback: ?ProgressCallback = null,
     /// Context pointer passed to progress_callback.
@@ -1104,7 +1113,28 @@ pub const Agent = struct {
     /// safeguards and are intentionally not gated by this flag.
     pub fn maybeAutoCompactHistory(self: *Agent) bool {
         if (!self.compact_context) return false;
-        return self.autoCompactHistory() catch false;
+        const compacted = self.autoCompactHistory() catch false;
+        if (compacted) self.resetSystemPromptState();
+        return compacted;
+    }
+
+    fn transcriptKey(self: *const Agent) ?[]const u8 {
+        return self.transcript_session_id orelse self.memory_session_id;
+    }
+
+    fn resetSystemPromptState(self: *Agent) void {
+        if (self.shown_sections) |*map| map.deinit();
+        self.shown_sections = null;
+        self.has_system_prompt = false;
+    }
+
+    fn providerAcceptsSystemDeltas(self: *const Agent) bool {
+        const name = self.provider.getName();
+        const first_only = [_][]const u8{ "Gemini", "Vertex", "gemini-cli", "claude-cli", "codex-cli", "openai-codex" };
+        for (first_only) |candidate| {
+            if (std.mem.eql(u8, name, candidate)) return false;
+        }
+        return true;
     }
 
     /// Auto-compact history when it exceeds thresholds.
@@ -1122,7 +1152,9 @@ pub const Agent = struct {
 
     /// Force-compress history for context exhaustion recovery.
     pub fn forceCompressHistory(self: *Agent) bool {
-        return compaction.forceCompressHistory(self.allocator, &self.history);
+        const compressed = compaction.forceCompressHistory(self.allocator, &self.history);
+        if (compressed) self.resetSystemPromptState();
+        return compressed;
     }
 
     fn appendUniqueString(
@@ -2286,7 +2318,7 @@ pub const Agent = struct {
                 const prev_map: ?*const sections.SectionMap = if (self.shown_sections != null) &self.shown_sections.? else null;
                 var plan = try sections.planSystemEntry(self.allocator, prev_map, &map);
                 defer plan.deinit();
-                if (!plan.baseline and prev_map != null and self.history.items.len > 0 and self.history.items[0].role == .system) {
+                if (!plan.baseline and prev_map != null and self.history.items.len > 0 and self.history.items[0].role == .system and self.providerAcceptsSystemDeltas()) {
                     // Positional delta: keep the cached baseline prompt untouched in
                     // history[0] and append only the changed sections as a system
                     // update message so the prefix stays cacheable.
@@ -2365,6 +2397,17 @@ pub const Agent = struct {
             if (system_delta_appended) {
                 self.allocator.free(final_system);
             } else if (self.history.items.len > 0 and self.history.items[0].role == .system) {
+                if (use_sections) {
+                    // Fresh baseline replaces any stale positional updates.
+                    var strip_idx: usize = self.history.items.len;
+                    while (strip_idx > 1) {
+                        strip_idx -= 1;
+                        if (self.history.items[strip_idx].role == .system and std.mem.startsWith(u8, self.history.items[strip_idx].content, "<system_update>")) {
+                            const removed = self.history.orderedRemove(strip_idx);
+                            removed.deinit(self.allocator);
+                        }
+                    }
+                }
                 self.history.items[0].deinit(self.allocator);
                 self.history.items[0] = .{
                     .role = .system,
@@ -2417,9 +2460,16 @@ pub const Agent = struct {
         // Keep the user message retained even if provider/tool steps fail.
         try self.appendOwnedHistoryMessage(.{ .role = .user, .content = enriched });
 
+        // Durable reset boundary runs before the new turn commits anything.
+        if (turn_input.clear_session) {
+            if (self.session_store) |store| {
+                if (self.transcriptKey()) |tkey| store.clearEntries(tkey) catch {};
+            }
+        }
+
         // Commit-before-render: user entry + generation task row are durable
         // before the first provider request of this turn.
-        if (turn_persistence.commitUserEntry(self.allocator, self.session_store, self.memory_session_id, safe_user_message)) |id| self.allocator.free(id);
+        if (turn_persistence.commitUserEntry(self.allocator, self.session_store, self.transcriptKey(), safe_user_message)) |id| self.allocator.free(id);
         var gen_task_id: ?[]u8 = null;
         var gen_task_state: []const u8 = "failed";
         defer if (gen_task_id) |tid| {
@@ -2428,7 +2478,7 @@ pub const Agent = struct {
             }
             self.allocator.free(tid);
         };
-        if (self.memory_session_id) |sid| {
+        if (self.transcriptKey()) |sid| {
             if (self.session_store) |store| {
                 if (store.vtable.saveSessionTask != null) {
                     if (turn_persistence.newId(self.allocator)) |tid| {
@@ -2548,7 +2598,8 @@ pub const Agent = struct {
                         var persist_ctx: StreamPersistCtx = .{
                             .allocator = self.allocator,
                             .store = self.session_store,
-                            .session_key = self.memory_session_id,
+                            .session_key = self.transcriptKey(),
+                            .redactor = self.redactor,
                             .user_cb = self.stream_callback.?,
                             .user_ctx = self.stream_ctx.?,
                         };
@@ -2835,10 +2886,10 @@ pub const Agent = struct {
                     .content = try self.dupeForHistory(display_text),
                 });
 
-                if (turn_persistence.commitAssistantEntry(self.allocator, self.session_store, self.memory_session_id, .{
-                    .text = display_text,
-                    .reasoning = response.reasoning_content orelse "",
-                    .reasoning_blocks = response.reasoning_blocks,
+                const committed_final = self.history.items[self.history.items.len - 1];
+                if (turn_persistence.commitAssistantEntry(self.allocator, self.session_store, self.transcriptKey(), .{
+                    .text = committed_final.content,
+                    .reasoning = "",
                     .usage = .{
                         .prompt_tokens = response.usage.prompt_tokens,
                         .completion_tokens = response.usage.completion_tokens,
@@ -2949,9 +3000,9 @@ pub const Agent = struct {
 
             {
                 const committed = self.history.items[self.history.items.len - 1];
-                if (turn_persistence.commitAssistantEntry(self.allocator, self.session_store, self.memory_session_id, .{
-                    .text = display_text,
-                    .reasoning = response.reasoning_content orelse "",
+                if (turn_persistence.commitAssistantEntry(self.allocator, self.session_store, self.transcriptKey(), .{
+                    .text = committed.content,
+                    .reasoning = "",
                     .tool_calls = committed.tool_calls,
                     .reasoning_blocks = committed.reasoning_blocks,
                     .usage = .{
@@ -3056,6 +3107,9 @@ pub const Agent = struct {
                         }
                         partial[idx] = .{ .name = call.name, .output = "", .success = false, .tool_call_id = call.tool_call_id };
                     }
+                    for (parsed_calls, 0..) |call, idx| {
+                        self.persistCompletedToolResult(arena, call, partial[idx]);
+                    }
                     try self.appendNativeInterruptResults(arena, parsed_calls, partial);
                     self.freeResponseFields(&response);
                     gen_task_state = "interrupted";
@@ -3085,6 +3139,7 @@ pub const Agent = struct {
                         break :blk ctxs[idx].result;
                     };
                     rememberToolCallResultInTurn(self.allocator, &seen_tool_call_results, call, result);
+                    self.persistCompletedToolResult(arena, call, result);
                     if (self.log_tool_calls) {
                         log.info(
                             "tool-call done session=0x{x} index={d} name={s} success={} duration_ms=0",
@@ -3104,7 +3159,18 @@ pub const Agent = struct {
             } else {
             for (parsed_calls, 0..) |call, idx| {
                 if (self.isInterruptRequested()) {
-                    if (native_path) try self.appendNativeInterruptResults(arena, parsed_calls, results_buf.items);
+                    if (native_path) {
+                        for (parsed_calls, 0..) |pcall, pidx| {
+                            const res = if (pidx < results_buf.items.len) results_buf.items[pidx] else ToolExecutionResult{
+                                .name = pcall.name,
+                                .output = "Interrupted by /stop",
+                                .success = false,
+                                .tool_call_id = pcall.tool_call_id,
+                            };
+                            self.persistCompletedToolResult(arena, pcall, res);
+                        }
+                        try self.appendNativeInterruptResults(arena, parsed_calls, results_buf.items);
+                    }
                     self.freeResponseFields(&response);
                     gen_task_state = "interrupted";
                     return self.interruptedReply();
@@ -3143,6 +3209,7 @@ pub const Agent = struct {
                     else
                         self.executeTool(arena, call);
                     rememberToolCallResultInTurn(self.allocator, &seen_tool_call_results, call, executed_result);
+                    self.persistCompletedToolResult(arena, call, executed_result);
                     break :blk executed_result;
                 };
                 const tool_duration: u64 = @as(u64, @intCast(@max(0, std_compat.time.milliTimestamp() - tool_timer)));
@@ -3207,7 +3274,6 @@ pub const Agent = struct {
                         .tool_call_id = try self.allocator.dupe(u8, call_id),
                         .name = try self.allocator.dupe(u8, res.name),
                     });
-                    if (turn_persistence.commitToolResultEntry(self.allocator, self.session_store, self.memory_session_id, call_id, res.name, content_copy, !res.success)) |entry_id| self.allocator.free(entry_id);
                 }
             } else {
                 // XML fallback: format tool results as text, add reflection prompt, and add to history
@@ -3549,6 +3615,15 @@ pub const Agent = struct {
             notice,
             res.output[tail_start..],
         });
+    }
+
+    fn persistCompletedToolResult(self: *Agent, arena: std.mem.Allocator, call: ParsedToolCall, result: ToolExecutionResult) void {
+        const call_id = call.tool_call_id orelse return;
+        if (call_id.len == 0) return;
+        const raw = if (result.output.len > 0) result.output else "Interrupted by /stop";
+        const scrubbed = providers.scrubToolOutputNoTruncate(arena, raw) catch raw;
+        const redacted = if (self.redactor) |r| (r.redact(arena, scrubbed) catch scrubbed) else scrubbed;
+        if (turn_persistence.commitToolResultEntry(self.allocator, self.session_store, self.transcriptKey(), call_id, call.name, redacted, !result.success)) |entry_id| self.allocator.free(entry_id);
     }
 
     /// Append one role=tool result per native call before an interrupt reply so
@@ -4368,11 +4443,22 @@ pub const Agent = struct {
 
     /// Trim history to prevent unbounded growth.
     fn trimHistory(self: *Agent) void {
+        var system_updates_before: usize = 0;
+        for (self.history.items) |msg| {
+            if (msg.role == .system and std.mem.startsWith(u8, msg.content, "<system_update>")) system_updates_before += 1;
+        }
         compaction.trimHistory(self.allocator, &self.history, self.max_history_messages);
         // Never start the retained window with an orphaned tool result.
         while (self.history.items.len > 2 and self.history.items[1].role == .tool) {
             const orphan = self.history.orderedRemove(1);
             orphan.deinit(self.allocator);
+        }
+        if (system_updates_before > 0) {
+            var system_updates_after: usize = 0;
+            for (self.history.items) |msg| {
+                if (msg.role == .system and std.mem.startsWith(u8, msg.content, "<system_update>")) system_updates_after += 1;
+            }
+            if (system_updates_after < system_updates_before) self.resetSystemPromptState();
         }
     }
 

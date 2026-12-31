@@ -441,6 +441,9 @@ pub fn isRetryableErrorName(name: []const u8) bool {
         "RateLimited",
         "Timeout",
         "RequestTimeout",
+        "CurlDnsError",
+        "CurlConnectError",
+        "CurlTimeout",
         "CurlWaitError",
         "CurlFailed",
         "CurlWriteError",
@@ -463,6 +466,11 @@ pub fn isRetryableErrorName(name: []const u8) bool {
 test "isRetryableErrorName classifies rate limits vs validation errors" {
     try std.testing.expect(isRetryableErrorName("RateLimited"));
     try std.testing.expect(isRetryableErrorName("CurlWaitError"));
+    try std.testing.expect(isRetryableErrorName("CurlDnsError"));
+    try std.testing.expect(isRetryableErrorName("CurlConnectError"));
+    try std.testing.expect(isRetryableErrorName("CurlTimeout"));
+    try std.testing.expect(!isRetryableErrorName("CurlTlsError"));
+    try std.testing.expect(!isRetryableErrorName("CurlInterrupted"));
     try std.testing.expect(!isRetryableErrorName("ApiError"));
     try std.testing.expect(!isRetryableErrorName("ContextLengthExceeded"));
     try std.testing.expect(!isRetryableErrorName("ProviderDoesNotSupportVision"));
