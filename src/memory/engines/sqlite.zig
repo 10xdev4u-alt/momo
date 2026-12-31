@@ -358,6 +358,42 @@ pub const SqliteMemory = struct {
             \\  updated_at  TEXT NOT NULL DEFAULT (datetime('now')),
             \\  FOREIGN KEY (memory_key) REFERENCES memories(key) ON DELETE CASCADE
             \\);
+            \\
+            \\-- Durable transcript entry log (append-only, replayed after head markers)
+            \\CREATE TABLE IF NOT EXISTS session_entries (
+            \\  id             TEXT PRIMARY KEY,
+            \\  session_id     TEXT NOT NULL,
+            \\  seq            INTEGER NOT NULL,
+            \\  kind           TEXT NOT NULL,
+            \\  origin_node_id TEXT NOT NULL DEFAULT '',
+            \\  sender_json    TEXT,
+            \\  data_json      TEXT NOT NULL,
+            \\  created_at     TEXT NOT NULL DEFAULT (datetime('now')),
+            \\  UNIQUE(session_id, seq)
+            \\);
+            \\CREATE INDEX IF NOT EXISTS idx_session_entries_session ON session_entries(session_id, seq);
+            \\
+            \\-- Per-session documents (provider_session_id, usage ledger, settings)
+            \\CREATE TABLE IF NOT EXISTS session_documents (
+            \\  session_id TEXT NOT NULL,
+            \\  key        TEXT NOT NULL,
+            \\  value_json TEXT NOT NULL,
+            \\  updated_at TEXT NOT NULL DEFAULT (datetime('now')),
+            \\  PRIMARY KEY (session_id, key)
+            \\);
+            \\
+            \\-- Resumable task rows (generation/tool phases)
+            \\CREATE TABLE IF NOT EXISTS session_tasks (
+            \\  id              TEXT PRIMARY KEY,
+            \\  session_id      TEXT NOT NULL,
+            \\  kind            TEXT NOT NULL,
+            \\  state           TEXT NOT NULL,
+            \\  checkpoint_json TEXT,
+            \\  restarts        INTEGER NOT NULL DEFAULT 0,
+            \\  created_at      TEXT NOT NULL DEFAULT (datetime('now')),
+            \\  updated_at      TEXT NOT NULL DEFAULT (datetime('now'))
+            \\);
+            \\CREATE INDEX IF NOT EXISTS idx_session_tasks_session ON session_tasks(session_id, state);
         ;
         var err_msg: [*c]u8 = null;
         const rc = c.sqlite3_exec(self.db, sql, null, null, &err_msg);
@@ -1057,6 +1093,240 @@ pub const SqliteMemory = struct {
         return list.toOwnedSlice(allocator);
     }
 
+    // ── Durable transcript entries / documents / tasks ─────────────
+
+    /// Generate a UUIDv7-shaped id (48-bit unix ms + 74 random bits) as lowercase hex.
+    pub fn newEntryId(allocator: std.mem.Allocator) ![]u8 {
+        var bytes: [16]u8 = undefined;
+        std_compat.crypto.random.bytes(&bytes);
+        const ms: u64 = @intCast(@max(0, std_compat.time.milliTimestamp()));
+        bytes[0] = @intCast((ms >> 40) & 0xff);
+        bytes[1] = @intCast((ms >> 32) & 0xff);
+        bytes[2] = @intCast((ms >> 24) & 0xff);
+        bytes[3] = @intCast((ms >> 16) & 0xff);
+        bytes[4] = @intCast((ms >> 8) & 0xff);
+        bytes[5] = @intCast(ms & 0xff);
+        bytes[6] = (bytes[6] & 0x0f) | 0x70;
+        bytes[8] = (bytes[8] & 0x3f) | 0x80;
+        const hex = std.fmt.bytesToHex(bytes, .lower);
+        return std.fmt.allocPrint(allocator, "{s}-{s}-{s}-{s}-{s}", .{
+            hex[0..8], hex[8..12], hex[12..16], hex[16..20], hex[20..32],
+        });
+    }
+
+    pub fn appendEntry(self: *Self, session_id: []const u8, kind: []const u8, data_json: []const u8, sender_json: ?[]const u8) !root.SessionEntry {
+        const id = try newEntryId(self.allocator);
+        errdefer self.allocator.free(id);
+
+        // Atomic append: sequence calculation and insert are a single SQL
+        // statement, so concurrent turns for one session cannot collide on seq.
+        const sql =
+            "INSERT INTO session_entries (id, session_id, seq, kind, origin_node_id, sender_json, data_json) " ++
+            "VALUES (?1, ?2, (SELECT COALESCE(MAX(seq), 0) + 1 FROM session_entries WHERE session_id = ?2), ?3, '', ?4, ?5) " ++
+            "RETURNING seq";
+        var stmt: ?*c.sqlite3_stmt = null;
+        if (c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null) != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        _ = c.sqlite3_bind_text(stmt, 1, id.ptr, @intCast(id.len), SQLITE_STATIC);
+        _ = c.sqlite3_bind_text(stmt, 2, session_id.ptr, @intCast(session_id.len), SQLITE_STATIC);
+        _ = c.sqlite3_bind_text(stmt, 3, kind.ptr, @intCast(kind.len), SQLITE_STATIC);
+        if (sender_json) |sender| {
+            _ = c.sqlite3_bind_text(stmt, 4, sender.ptr, @intCast(sender.len), SQLITE_STATIC);
+        } else {
+            _ = c.sqlite3_bind_null(stmt, 4);
+        }
+        _ = c.sqlite3_bind_text(stmt, 5, data_json.ptr, @intCast(data_json.len), SQLITE_STATIC);
+        if (c.sqlite3_step(stmt) != c.SQLITE_ROW) return error.StepFailed;
+        const seq_val = c.sqlite3_column_int64(stmt, 0);
+        const seq: u64 = if (seq_val > 0) @intCast(seq_val) else 1;
+
+        return .{
+            .id = id,
+            .session_id = try self.allocator.dupe(u8, session_id),
+            .seq = seq,
+            .kind = try self.allocator.dupe(u8, kind),
+            .origin_node_id = try self.allocator.dupe(u8, ""),
+            .sender_json = if (sender_json) |sender| try self.allocator.dupe(u8, sender) else null,
+            .data_json = try self.allocator.dupe(u8, data_json),
+            .created_at = try self.allocator.dupe(u8, ""),
+        };
+    }
+
+    pub fn updateEntry(self: *Self, entry_id: []const u8, data_json: []const u8) !void {
+        const sql = "UPDATE session_entries SET data_json = ?2 WHERE id = ?1";
+        var stmt: ?*c.sqlite3_stmt = null;
+        if (c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null) != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        _ = c.sqlite3_bind_text(stmt, 1, entry_id.ptr, @intCast(entry_id.len), SQLITE_STATIC);
+        _ = c.sqlite3_bind_text(stmt, 2, data_json.ptr, @intCast(data_json.len), SQLITE_STATIC);
+        if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.StepFailed;
+    }
+
+    pub fn clearEntries(self: *Self, session_id: []const u8) !void {
+        const sql = "DELETE FROM session_entries WHERE session_id = ?1";
+        var stmt: ?*c.sqlite3_stmt = null;
+        if (c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null) != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        _ = c.sqlite3_bind_text(stmt, 1, session_id.ptr, @intCast(session_id.len), SQLITE_STATIC);
+        if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.StepFailed;
+    }
+
+    pub fn deleteEntry(self: *Self, entry_id: []const u8) !void {
+        const sql = "DELETE FROM session_entries WHERE id = ?1";
+        var stmt: ?*c.sqlite3_stmt = null;
+        if (c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null) != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        _ = c.sqlite3_bind_text(stmt, 1, entry_id.ptr, @intCast(entry_id.len), SQLITE_STATIC);
+        if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.StepFailed;
+    }
+
+    pub fn loadEntries(self: *Self, allocator: std.mem.Allocator, session_id: []const u8) ![]root.SessionEntry {
+        const sql =
+            "SELECT id, session_id, seq, kind, origin_node_id, sender_json, data_json, created_at " ++
+            "FROM session_entries WHERE session_id = ?1 ORDER BY seq ASC";
+        var stmt: ?*c.sqlite3_stmt = null;
+        if (c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null) != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        _ = c.sqlite3_bind_text(stmt, 1, session_id.ptr, @intCast(session_id.len), SQLITE_STATIC);
+
+        var list: std.ArrayListUnmanaged(root.SessionEntry) = .empty;
+        errdefer {
+            for (list.items) |e| e.deinit(allocator);
+            list.deinit(allocator);
+        }
+        while (c.sqlite3_step(stmt) == c.SQLITE_ROW) {
+            const id = (try colTextDup(allocator, stmt, 0)) orelse continue;
+            const sid = (try colTextDup(allocator, stmt, 1)) orelse try allocator.dupe(u8, "");
+            const kind = (try colTextDup(allocator, stmt, 3)) orelse try allocator.dupe(u8, "");
+            const node = (try colTextDup(allocator, stmt, 4)) orelse try allocator.dupe(u8, "");
+            const sender = try colTextDup(allocator, stmt, 5);
+            const data = (try colTextDup(allocator, stmt, 6)) orelse try allocator.dupe(u8, "");
+            const created = (try colTextDup(allocator, stmt, 7)) orelse try allocator.dupe(u8, "");
+            const seq_val = c.sqlite3_column_int64(stmt, 2);
+            try list.append(allocator, .{
+                .id = id,
+                .session_id = sid,
+                .seq = if (seq_val < 0) 0 else @intCast(seq_val),
+                .kind = kind,
+                .origin_node_id = node,
+                .sender_json = sender,
+                .data_json = data,
+                .created_at = created,
+            });
+        }
+        return list.toOwnedSlice(allocator);
+    }
+
+    fn colTextDup(allocator: std.mem.Allocator, stmt: ?*c.sqlite3_stmt, col: c_int) !?[]const u8 {
+        if (c.sqlite3_column_type(stmt, col) == c.SQLITE_NULL) return null;
+        const ptr = c.sqlite3_column_text(stmt, col);
+        const len: usize = @intCast(c.sqlite3_column_bytes(stmt, col));
+        if (ptr == null) return null;
+        return try allocator.dupe(u8, ptr[0..len]);
+    }
+
+    pub fn setDocument(self: *Self, session_id: []const u8, key: []const u8, value_json: []const u8) !void {
+        const sql =
+            "INSERT INTO session_documents (session_id, key, value_json, updated_at) VALUES (?1, ?2, ?3, datetime('now')) " ++
+            "ON CONFLICT(session_id, key) DO UPDATE SET value_json = excluded.value_json, updated_at = datetime('now')";
+        var stmt: ?*c.sqlite3_stmt = null;
+        if (c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null) != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        _ = c.sqlite3_bind_text(stmt, 1, session_id.ptr, @intCast(session_id.len), SQLITE_STATIC);
+        _ = c.sqlite3_bind_text(stmt, 2, key.ptr, @intCast(key.len), SQLITE_STATIC);
+        _ = c.sqlite3_bind_text(stmt, 3, value_json.ptr, @intCast(value_json.len), SQLITE_STATIC);
+        if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.StepFailed;
+    }
+
+    pub fn getDocument(self: *Self, allocator: std.mem.Allocator, session_id: []const u8, key: []const u8) !?[]u8 {
+        const sql = "SELECT value_json FROM session_documents WHERE session_id = ?1 AND key = ?2";
+        var stmt: ?*c.sqlite3_stmt = null;
+        if (c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null) != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        _ = c.sqlite3_bind_text(stmt, 1, session_id.ptr, @intCast(session_id.len), SQLITE_STATIC);
+        _ = c.sqlite3_bind_text(stmt, 2, key.ptr, @intCast(key.len), SQLITE_STATIC);
+        if (c.sqlite3_step(stmt) != c.SQLITE_ROW) return null;
+        const value = (try colTextDup(allocator, stmt, 0)) orelse return null;
+        return @constCast(value);
+    }
+
+    pub fn saveTask(self: *Self, task: root.SessionTask) !void {
+        const sql =
+            "INSERT INTO session_tasks (id, session_id, kind, state, checkpoint_json, restarts) VALUES (?1, ?2, ?3, ?4, ?5, ?6) " ++
+            "ON CONFLICT(id) DO UPDATE SET state = excluded.state, checkpoint_json = excluded.checkpoint_json, " ++
+            "restarts = excluded.restarts, updated_at = datetime('now')";
+        var stmt: ?*c.sqlite3_stmt = null;
+        if (c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null) != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        _ = c.sqlite3_bind_text(stmt, 1, task.id.ptr, @intCast(task.id.len), SQLITE_STATIC);
+        _ = c.sqlite3_bind_text(stmt, 2, task.session_id.ptr, @intCast(task.session_id.len), SQLITE_STATIC);
+        _ = c.sqlite3_bind_text(stmt, 3, task.kind.ptr, @intCast(task.kind.len), SQLITE_STATIC);
+        _ = c.sqlite3_bind_text(stmt, 4, task.state.ptr, @intCast(task.state.len), SQLITE_STATIC);
+        if (task.checkpoint_json) |cp| {
+            _ = c.sqlite3_bind_text(stmt, 5, cp.ptr, @intCast(cp.len), SQLITE_STATIC);
+        } else {
+            _ = c.sqlite3_bind_null(stmt, 5);
+        }
+        _ = c.sqlite3_bind_int64(stmt, 6, @intCast(task.restarts));
+        if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.StepFailed;
+    }
+
+    pub fn updateTask(self: *Self, task_id: []const u8, state: []const u8, checkpoint_json: ?[]const u8, restarts: u32) !void {
+        const sql =
+            "UPDATE session_tasks SET state = ?2, checkpoint_json = ?3, restarts = ?4, updated_at = datetime('now') WHERE id = ?1";
+        var stmt: ?*c.sqlite3_stmt = null;
+        if (c.sqlite3_prepare_v2(self.db, sql, -1, &stmt, null) != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        _ = c.sqlite3_bind_text(stmt, 1, task_id.ptr, @intCast(task_id.len), SQLITE_STATIC);
+        _ = c.sqlite3_bind_text(stmt, 2, state.ptr, @intCast(state.len), SQLITE_STATIC);
+        if (checkpoint_json) |cp| {
+            _ = c.sqlite3_bind_text(stmt, 3, cp.ptr, @intCast(cp.len), SQLITE_STATIC);
+        } else {
+            _ = c.sqlite3_bind_null(stmt, 3);
+        }
+        _ = c.sqlite3_bind_int64(stmt, 4, @intCast(restarts));
+        if (c.sqlite3_step(stmt) != c.SQLITE_DONE) return error.StepFailed;
+    }
+
+    pub fn listTasks(self: *Self, allocator: std.mem.Allocator, session_id: []const u8, state: ?[]const u8) ![]root.SessionTask {
+        const sql_all = "SELECT id, session_id, kind, state, checkpoint_json, restarts, created_at, updated_at FROM session_tasks WHERE session_id = ?1 ORDER BY created_at ASC, rowid ASC";
+        const sql_state = "SELECT id, session_id, kind, state, checkpoint_json, restarts, created_at, updated_at FROM session_tasks WHERE session_id = ?1 AND state = ?2 ORDER BY created_at ASC, rowid ASC";
+        var stmt: ?*c.sqlite3_stmt = null;
+        if (c.sqlite3_prepare_v2(self.db, if (state != null) sql_state else sql_all, -1, &stmt, null) != c.SQLITE_OK) return error.PrepareFailed;
+        defer _ = c.sqlite3_finalize(stmt);
+        _ = c.sqlite3_bind_text(stmt, 1, session_id.ptr, @intCast(session_id.len), SQLITE_STATIC);
+        if (state) |s| {
+            _ = c.sqlite3_bind_text(stmt, 2, s.ptr, @intCast(s.len), SQLITE_STATIC);
+        }
+
+        var list: std.ArrayListUnmanaged(root.SessionTask) = .empty;
+        errdefer {
+            for (list.items) |t| t.deinit(allocator);
+            list.deinit(allocator);
+        }
+        while (c.sqlite3_step(stmt) == c.SQLITE_ROW) {
+            const id = (try colTextDup(allocator, stmt, 0)) orelse continue;
+            const sid = (try colTextDup(allocator, stmt, 1)) orelse try allocator.dupe(u8, "");
+            const kind = (try colTextDup(allocator, stmt, 2)) orelse try allocator.dupe(u8, "");
+            const st = (try colTextDup(allocator, stmt, 3)) orelse try allocator.dupe(u8, "");
+            const cp = try colTextDup(allocator, stmt, 4);
+            const restarts = c.sqlite3_column_int64(stmt, 5);
+            const created = (try colTextDup(allocator, stmt, 6)) orelse try allocator.dupe(u8, "");
+            const updated = (try colTextDup(allocator, stmt, 7)) orelse try allocator.dupe(u8, "");
+            try list.append(allocator, .{
+                .id = id,
+                .session_id = sid,
+                .kind = kind,
+                .state = st,
+                .checkpoint_json = cp,
+                .restarts = if (restarts < 0) 0 else @intCast(restarts),
+                .created_at = created,
+                .updated_at = updated,
+            });
+        }
+        return list.toOwnedSlice(allocator);
+    }
+
     // ── SessionStore vtable ────────────────────────────────────────
 
     fn implSessionSaveMessage(ptr: *anyopaque, session_id: []const u8, role: []const u8, content: []const u8) anyerror!void {
@@ -1109,6 +1379,56 @@ pub const SqliteMemory = struct {
         return self_.loadMessagesDetailed(allocator, session_id, limit, offset);
     }
 
+    fn implSessionAppendEntry(ptr: *anyopaque, session_id: []const u8, kind: []const u8, data_json: []const u8, sender_json: ?[]const u8) anyerror!root.SessionEntry {
+        const self_: *Self = @ptrCast(@alignCast(ptr));
+        return self_.appendEntry(session_id, kind, data_json, sender_json);
+    }
+
+    fn implSessionUpdateEntry(ptr: *anyopaque, entry_id: []const u8, data_json: []const u8) anyerror!void {
+        const self_: *Self = @ptrCast(@alignCast(ptr));
+        return self_.updateEntry(entry_id, data_json);
+    }
+
+    fn implSessionDeleteEntry(ptr: *anyopaque, entry_id: []const u8) anyerror!void {
+        const self_: *Self = @ptrCast(@alignCast(ptr));
+        return self_.deleteEntry(entry_id);
+    }
+
+    fn implSessionClearEntries(ptr: *anyopaque, session_id: []const u8) anyerror!void {
+        const self_: *Self = @ptrCast(@alignCast(ptr));
+        return self_.clearEntries(session_id);
+    }
+
+    fn implSessionLoadEntries(ptr: *anyopaque, allocator: std.mem.Allocator, session_id: []const u8) anyerror![]root.SessionEntry {
+        const self_: *Self = @ptrCast(@alignCast(ptr));
+        return self_.loadEntries(allocator, session_id);
+    }
+
+    fn implSessionSetDocument(ptr: *anyopaque, session_id: []const u8, key: []const u8, value_json: []const u8) anyerror!void {
+        const self_: *Self = @ptrCast(@alignCast(ptr));
+        return self_.setDocument(session_id, key, value_json);
+    }
+
+    fn implSessionGetDocument(ptr: *anyopaque, allocator: std.mem.Allocator, session_id: []const u8, key: []const u8) anyerror!?[]u8 {
+        const self_: *Self = @ptrCast(@alignCast(ptr));
+        return self_.getDocument(allocator, session_id, key);
+    }
+
+    fn implSessionSaveTask(ptr: *anyopaque, task: root.SessionTask) anyerror!void {
+        const self_: *Self = @ptrCast(@alignCast(ptr));
+        return self_.saveTask(task);
+    }
+
+    fn implSessionUpdateTask(ptr: *anyopaque, task_id: []const u8, state: []const u8, checkpoint_json: ?[]const u8, restarts: u32) anyerror!void {
+        const self_: *Self = @ptrCast(@alignCast(ptr));
+        return self_.updateTask(task_id, state, checkpoint_json, restarts);
+    }
+
+    fn implSessionListTasks(ptr: *anyopaque, allocator: std.mem.Allocator, session_id: []const u8, state: ?[]const u8) anyerror![]root.SessionTask {
+        const self_: *Self = @ptrCast(@alignCast(ptr));
+        return self_.listTasks(allocator, session_id, state);
+    }
+
     const session_vtable = root.SessionStore.VTable{
         .saveMessage = &implSessionSaveMessage,
         .loadMessages = &implSessionLoadMessages,
@@ -1120,6 +1440,16 @@ pub const SqliteMemory = struct {
         .listSessions = &implSessionListSessions,
         .countDetailedMessages = &implSessionCountDetailedMessages,
         .loadMessagesDetailed = &implSessionLoadMessagesDetailed,
+        .appendSessionEntry = &implSessionAppendEntry,
+        .updateSessionEntry = &implSessionUpdateEntry,
+        .deleteSessionEntry = &implSessionDeleteEntry,
+        .clearSessionEntries = &implSessionClearEntries,
+        .loadSessionEntries = &implSessionLoadEntries,
+        .setSessionDocument = &implSessionSetDocument,
+        .getSessionDocument = &implSessionGetDocument,
+        .saveSessionTask = &implSessionSaveTask,
+        .updateSessionTask = &implSessionUpdateTask,
+        .listSessionTasks = &implSessionListTasks,
     };
 
     pub fn sessionStore(self: *Self) root.SessionStore {
@@ -2665,4 +2995,43 @@ test "SqliteMemory.init on non-sqlite file errors and frees the partially-opened
         error.MigrationFailed, error.PrepareFailed => {},
         else => return err,
     }
+}
+
+test "sqlite: migration from messages-only schema is idempotent" {
+    const allocator = std.testing.allocator;
+    const path = try std.fmt.allocPrintSentinel(allocator, "/tmp/momo-migration-{d}.db", .{std_compat.time.milliTimestamp()}, 0);
+    defer {
+        std_compat.fs.deleteFileAbsolute(path) catch {};
+        var wal_buf: [512]u8 = undefined;
+        if (std.fmt.bufPrint(&wal_buf, "{s}-wal", .{path})) |wal| std_compat.fs.deleteFileAbsolute(wal) catch {} else |_| {}
+        allocator.free(path);
+    }
+
+    var raw_db: ?*c.sqlite3 = null;
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_open(path.ptr, &raw_db));
+    const legacy_sql =
+        "CREATE TABLE messages (id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, role TEXT NOT NULL, content TEXT NOT NULL, created_at TEXT DEFAULT (datetime('now')));" ++
+        "INSERT INTO messages (session_id, role, content) VALUES ('legacy', 'user', 'old hello');";
+    try std.testing.expectEqual(c.SQLITE_OK, c.sqlite3_exec(raw_db, legacy_sql, null, null, null));
+    _ = c.sqlite3_close(raw_db);
+
+    var mem = try SqliteMemory.init(allocator, path.ptr);
+    defer mem.deinit();
+    const legacy_rows = try mem.loadMessages(allocator, "legacy");
+    defer root.freeMessages(allocator, legacy_rows);
+    try std.testing.expectEqual(@as(usize, 1), legacy_rows.len);
+    try std.testing.expectEqualStrings("old hello", legacy_rows[0].content);
+
+    const id1 = try SqliteMemory.newEntryId(allocator);
+    allocator.free(id1);
+
+    var mem2 = try SqliteMemory.init(allocator, path.ptr);
+    defer mem2.deinit();
+    const entry = try mem2.appendEntry("legacy", "user", "{\"text\":\"hi\"}", null);
+    defer entry.deinit(allocator);
+    try std.testing.expectEqual(@as(u64, 1), entry.seq);
+    const loaded = try mem2.loadEntries(allocator, "legacy");
+    defer root.freeSessionEntries(allocator, loaded);
+    try std.testing.expectEqual(@as(usize, 1), loaded.len);
+    try std.testing.expectEqualStrings("user", loaded[0].kind);
 }

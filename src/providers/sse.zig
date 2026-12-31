@@ -20,6 +20,7 @@ fn finalizeStreamResult(
     accumulated: []const u8,
     stream_usage: ?root.TokenUsage,
     tool_calls: []const root.ToolCall,
+    reasoning_blocks: []const root.ReasoningBlock,
 ) !root.StreamChatResult {
     var content: ?[]const u8 = null;
     var reasoning_content: ?[]const u8 = null;
@@ -40,6 +41,7 @@ fn finalizeStreamResult(
         .usage = usage,
         .model = "",
         .tool_calls = tool_calls,
+        .reasoning_blocks = reasoning_blocks,
     };
 }
 
@@ -876,7 +878,7 @@ pub fn curlStream(
             log.warn("curlStream proceeding despite wait failure after partial stream output", .{});
             try closeReasoningBlock(allocator, &accumulated, &in_reasoning, callback, ctx);
             callback(ctx, root.StreamChunk.finalChunk());
-            return finalizeStreamResult(allocator, accumulated.items, stream_usage, try tool_assembler.finishComplete(allocator));
+            return finalizeStreamResult(allocator, accumulated.items, stream_usage, try tool_assembler.finishComplete(allocator), &.{});
         }
         return error.CurlWaitError;
     };
@@ -889,7 +891,7 @@ pub fn curlStream(
                 log.warn("curlStream exit code {d} after partial stream output; returning accumulated output", .{code});
                 try closeReasoningBlock(allocator, &accumulated, &in_reasoning, callback, ctx);
                 callback(ctx, root.StreamChunk.finalChunk());
-                return finalizeStreamResult(allocator, accumulated.items, stream_usage, try tool_assembler.finishComplete(allocator));
+                return finalizeStreamResult(allocator, accumulated.items, stream_usage, try tool_assembler.finishComplete(allocator), &.{});
             }
             return error.CurlFailed;
         },
@@ -898,7 +900,7 @@ pub fn curlStream(
                 log.warn("curlStream abnormal termination after partial stream output; returning accumulated output", .{});
                 try closeReasoningBlock(allocator, &accumulated, &in_reasoning, callback, ctx);
                 callback(ctx, root.StreamChunk.finalChunk());
-                return finalizeStreamResult(allocator, accumulated.items, stream_usage, try tool_assembler.finishComplete(allocator));
+                return finalizeStreamResult(allocator, accumulated.items, stream_usage, try tool_assembler.finishComplete(allocator), &.{});
             }
             return error.CurlFailed;
         },
@@ -907,7 +909,7 @@ pub fn curlStream(
     // Signal stream completion only after curl exits successfully.
     try closeReasoningBlock(allocator, &accumulated, &in_reasoning, callback, ctx);
     callback(ctx, root.StreamChunk.finalChunk());
-    return finalizeStreamResult(allocator, accumulated.items, stream_usage, try tool_assembler.finishComplete(allocator));
+    return finalizeStreamResult(allocator, accumulated.items, stream_usage, try tool_assembler.finishComplete(allocator), &.{});
 }
 
 // ════════════════════════════════════════════════════════════════════════════
@@ -1014,6 +1016,72 @@ pub fn extractAnthropicUsage(json_str: []const u8) !?u32 {
     return @intCast(output_tokens.integer);
 }
 
+const AnthropicThinkingState = struct {
+    thinking: std.ArrayListUnmanaged(u8) = .empty,
+    signature: std.ArrayListUnmanaged(u8) = .empty,
+    blocks: std.ArrayListUnmanaged(root.ReasoningBlock) = .empty,
+
+    fn deinit(self: *AnthropicThinkingState, allocator: std.mem.Allocator) void {
+        self.thinking.deinit(allocator);
+        self.signature.deinit(allocator);
+        for (self.blocks.items) |b| {
+            allocator.free(b.thinking);
+            allocator.free(b.signature);
+        }
+        self.blocks.deinit(allocator);
+    }
+
+    fn clearCurrent(self: *AnthropicThinkingState) void {
+        self.thinking.clearRetainingCapacity();
+        self.signature.clearRetainingCapacity();
+    }
+
+    fn finalizeCurrent(self: *AnthropicThinkingState, allocator: std.mem.Allocator) !void {
+        if (self.thinking.items.len == 0 and self.signature.items.len == 0) return;
+        const thinking_copy = try allocator.dupe(u8, self.thinking.items);
+        errdefer allocator.free(thinking_copy);
+        const signature_copy = try allocator.dupe(u8, self.signature.items);
+        errdefer allocator.free(signature_copy);
+        try self.blocks.append(allocator, .{ .thinking = thinking_copy, .signature = signature_copy });
+        self.clearCurrent();
+    }
+
+    fn handleLine(self: *AnthropicThinkingState, allocator: std.mem.Allocator, current_event: []const u8, line: []const u8) !void {
+        if (!std.mem.eql(u8, current_event, "content_block_start") and
+            !std.mem.eql(u8, current_event, "content_block_delta") and
+            !std.mem.eql(u8, current_event, "content_block_stop")) return;
+        const trimmed = std_compat.mem.trimRight(u8, line, "\r");
+        if (!std.mem.startsWith(u8, trimmed, "data:")) return;
+        const data = if (trimmed.len > 5 and trimmed[5] == ' ') trimmed[6..] else trimmed[5..];
+        const parsed = std.json.parseFromSlice(std.json.Value, allocator, data, .{}) catch return;
+        defer parsed.deinit();
+        if (parsed.value != .object) return;
+        const obj = parsed.value.object;
+        if (std.mem.eql(u8, current_event, "content_block_start")) {
+            const cb = obj.get("content_block") orelse return;
+            if (cb != .object) return;
+            const t = cb.object.get("type") orelse return;
+            if (t == .string and std.mem.eql(u8, t.string, "thinking")) self.clearCurrent();
+            return;
+        }
+        if (std.mem.eql(u8, current_event, "content_block_stop")) {
+            try self.finalizeCurrent(allocator);
+            return;
+        }
+        const delta = obj.get("delta") orelse return;
+        if (delta != .object) return;
+        const dtype = delta.object.get("type") orelse return;
+        if (dtype != .string) return;
+        if (std.mem.eql(u8, dtype.string, "thinking_delta")) {
+            const text = delta.object.get("thinking") orelse return;
+            if (text == .string) try self.thinking.appendSlice(allocator, text.string);
+        } else if (std.mem.eql(u8, dtype.string, "signature_delta")) {
+            const sig = delta.object.get("signature") orelse return;
+            if (sig == .string) try self.signature.appendSlice(allocator, sig.string);
+        }
+    }
+};
+
 /// Run curl in SSE streaming mode for Anthropic and parse output line by line.
 ///
 /// Similar to `curlStream()` but uses stateful Anthropic SSE parsing.
@@ -1115,6 +1183,8 @@ pub fn curlStreamAnthropic(
     var saw_done = false;
     var tool_assembler = ToolCallAssembler{};
     defer tool_assembler.deinit(allocator);
+    var thinking_state = AnthropicThinkingState{};
+    defer thinking_state.deinit(allocator);
 
     const file = child.stdout.?;
     var read_buf: [4096]u8 = undefined;
@@ -1125,6 +1195,7 @@ pub fn curlStreamAnthropic(
 
         for (read_buf[0..n]) |byte| {
             if (byte == '\n') {
+                try thinking_state.handleLine(allocator, current_event, line_buf.items);
                 if (try applyAnthropicToolCallLine(allocator, &tool_assembler, current_event, line_buf.items)) {
                     line_buf.clearRetainingCapacity();
                     continue;
@@ -1173,7 +1244,7 @@ pub fn curlStreamAnthropic(
         if (root.shouldRecoverPartialStream(accumulated.items.len, saw_done)) {
             log.warn("curlStreamAnthropic proceeding despite wait failure after partial stream output", .{});
             callback(ctx, root.StreamChunk.finalChunk());
-            return finalizeStreamResult(allocator, accumulated.items, anthropic_usage, try tool_assembler.finishComplete(allocator));
+            return finalizeStreamResult(allocator, accumulated.items, anthropic_usage, try tool_assembler.finishComplete(allocator), try thinking_state.blocks.toOwnedSlice(allocator));
         }
         return error.CurlWaitError;
     };
@@ -1182,7 +1253,7 @@ pub fn curlStreamAnthropic(
             if (root.shouldRecoverPartialStream(accumulated.items.len, saw_done)) {
                 log.warn("curlStreamAnthropic exit code {d} after partial stream output; returning accumulated output", .{code});
                 callback(ctx, root.StreamChunk.finalChunk());
-                return finalizeStreamResult(allocator, accumulated.items, anthropic_usage, try tool_assembler.finishComplete(allocator));
+                return finalizeStreamResult(allocator, accumulated.items, anthropic_usage, try tool_assembler.finishComplete(allocator), try thinking_state.blocks.toOwnedSlice(allocator));
             }
             return error.CurlFailed;
         },
@@ -1190,7 +1261,7 @@ pub fn curlStreamAnthropic(
             if (root.shouldRecoverPartialStream(accumulated.items.len, saw_done)) {
                 log.warn("curlStreamAnthropic abnormal termination after partial stream output; returning accumulated output", .{});
                 callback(ctx, root.StreamChunk.finalChunk());
-                return finalizeStreamResult(allocator, accumulated.items, anthropic_usage, try tool_assembler.finishComplete(allocator));
+                return finalizeStreamResult(allocator, accumulated.items, anthropic_usage, try tool_assembler.finishComplete(allocator), try thinking_state.blocks.toOwnedSlice(allocator));
             }
             return error.CurlFailed;
         },
@@ -1198,7 +1269,7 @@ pub fn curlStreamAnthropic(
 
     try validateAnthropicStreamOutcome(accumulated.items.len, saw_done);
     callback(ctx, root.StreamChunk.finalChunk());
-    return finalizeStreamResult(allocator, accumulated.items, anthropic_usage, try tool_assembler.finishComplete(allocator));
+    return finalizeStreamResult(allocator, accumulated.items, anthropic_usage, try tool_assembler.finishComplete(allocator), try thinking_state.blocks.toOwnedSlice(allocator));
 }
 
 fn validateAnthropicStreamOutcome(accumulated_len: usize, saw_done: bool) !void {
@@ -1518,6 +1589,7 @@ test "finalizeStreamResult separates think blocks into reasoning content" {
         "<think>private trace</think>Visible answer",
         .{ .completion_tokens = 4, .total_tokens = 4 },
         &.{},
+        &.{},
     );
     defer {
         if (result.content) |content| std.testing.allocator.free(content);
@@ -1723,4 +1795,20 @@ test "sse: assembles anthropic input_json_delta" {
     try std.testing.expectEqualStrings("toolu_1", calls[0].id);
     try std.testing.expectEqualStrings("file_read", calls[0].name);
     try std.testing.expectEqualStrings("{\"path\":\"file_read\"}", calls[0].arguments);
+}
+
+test "sse: assembles anthropic thinking signature_delta blocks" {
+    const allocator = std.testing.allocator;
+    var state = AnthropicThinkingState{};
+    defer state.deinit(allocator);
+
+    try state.handleLine(allocator, "content_block_start", "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"\"}}");
+    try state.handleLine(allocator, "content_block_delta", "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"plan \"}}");
+    try state.handleLine(allocator, "content_block_delta", "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\"step\"}}");
+    try state.handleLine(allocator, "content_block_delta", "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\"sig_abc\"}}");
+    try state.handleLine(allocator, "content_block_stop", "data: {\"type\":\"content_block_stop\",\"index\":0}");
+
+    try std.testing.expectEqual(@as(usize, 1), state.blocks.items.len);
+    try std.testing.expectEqualStrings("plan step", state.blocks.items[0].thinking);
+    try std.testing.expectEqualStrings("sig_abc", state.blocks.items[0].signature);
 }

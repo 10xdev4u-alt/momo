@@ -582,6 +582,40 @@ fn serializeAnthropicMessages(
     }
 }
 
+/// Serialize system messages as Anthropic content blocks with a prompt-cache
+/// breakpoint on the last stable block. Returns true when a system field was written.
+fn appendAnthropicSystemBlocks(buf: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, messages: []const ChatMessage) !bool {
+    var total: usize = 0;
+    for (messages) |msg| {
+        if (msg.role == .system and msg.content.len > 0) total += 1;
+    }
+    if (total == 0) return false;
+    try buf.appendSlice(allocator, ",\"system\":[");
+    var idx: usize = 0;
+    for (messages) |msg| {
+        if (msg.role != .system or msg.content.len == 0) continue;
+        if (idx > 0) try buf.append(allocator, ',');
+        idx += 1;
+        try buf.appendSlice(allocator, "{\"type\":\"text\",\"text\":");
+        try root.appendJsonString(buf, allocator, msg.content);
+        if (idx == total) {
+            try buf.appendSlice(allocator, ",\"cache_control\":{\"type\":\"ephemeral\"}");
+        }
+        try buf.append(allocator, '}');
+    }
+    try buf.append(allocator, ']');
+    return true;
+}
+
+fn appendAnthropicCacheMetadata(buf: *std.ArrayListUnmanaged(u8), allocator: std.mem.Allocator, request: ChatRequest) !void {
+    if (request.provider_session_id) |sid| {
+        if (sid.len == 0) return;
+        try buf.appendSlice(allocator, ",\"metadata\":{\"user_id\":");
+        try root.appendJsonString(buf, allocator, sid);
+        try buf.append(allocator, '}');
+    }
+}
+
 /// Build a full chat request JSON body from a ChatRequest (Anthropic messages format).
 /// System messages are extracted and placed in the top-level "system" field.
 /// User/assistant/tool messages go in the "messages" array.
@@ -594,15 +628,6 @@ fn buildChatRequestBody(
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buf.deinit(allocator);
 
-    // Extract system prompt (Anthropic puts it top-level, not in messages array)
-    var system_prompt: ?[]const u8 = null;
-    for (request.messages) |msg| {
-        if (msg.role == .system) {
-            system_prompt = msg.content;
-            break;
-        }
-    }
-
     try buf.appendSlice(allocator, "{\"model\":\"");
     try buf.appendSlice(allocator, model);
     try buf.appendSlice(allocator, "\",\"max_tokens\":");
@@ -610,11 +635,8 @@ fn buildChatRequestBody(
     var max_buf: [16]u8 = undefined;
     const max_str = std.fmt.bufPrint(&max_buf, "{d}", .{max_tokens}) catch return error.AnthropicApiError;
     try buf.appendSlice(allocator, max_str);
-
-    if (system_prompt) |sys| {
-        try buf.appendSlice(allocator, ",\"system\":");
-        try root.appendJsonString(&buf, allocator, sys);
-    }
+    try appendAnthropicCacheMetadata(&buf, allocator, request);
+    _ = try appendAnthropicSystemBlocks(&buf, allocator, request.messages);
 
     try buf.appendSlice(allocator, ",\"messages\":[");
     try serializeAnthropicMessages(&buf, allocator, request.messages);
@@ -643,15 +665,6 @@ fn buildStreamingChatRequestBody(
     var buf: std.ArrayListUnmanaged(u8) = .empty;
     errdefer buf.deinit(allocator);
 
-    // Extract system prompt (Anthropic puts it top-level, not in messages array)
-    var system_prompt: ?[]const u8 = null;
-    for (request.messages) |msg| {
-        if (msg.role == .system) {
-            system_prompt = msg.content;
-            break;
-        }
-    }
-
     try buf.appendSlice(allocator, "{\"model\":\"");
     try buf.appendSlice(allocator, model);
     try buf.appendSlice(allocator, "\",\"max_tokens\":");
@@ -659,11 +672,8 @@ fn buildStreamingChatRequestBody(
     var max_buf2: [16]u8 = undefined;
     const max_str = std.fmt.bufPrint(&max_buf2, "{d}", .{max_tokens}) catch return error.AnthropicApiError;
     try buf.appendSlice(allocator, max_str);
-
-    if (system_prompt) |sys| {
-        try buf.appendSlice(allocator, ",\"system\":");
-        try root.appendJsonString(&buf, allocator, sys);
-    }
+    try appendAnthropicCacheMetadata(&buf, allocator, request);
+    _ = try appendAnthropicSystemBlocks(&buf, allocator, request.messages);
 
     try buf.appendSlice(allocator, ",\"messages\":[");
     try serializeAnthropicMessages(&buf, allocator, request.messages);
@@ -1418,4 +1428,46 @@ test "anthropic: tool_use/tool_result blocks" {
     try std.testing.expectEqualStrings("tool_result", tool_blocks.items[0].object.get("type").?.string);
     try std.testing.expectEqualStrings("toolu_1", tool_blocks.items[0].object.get("tool_use_id").?.string);
     try std.testing.expectEqualStrings("line one", tool_blocks.items[0].object.get("content").?.string);
+}
+
+test "anthropic: cache_control breakpoints on system and last tool" {
+    const allocator = std.testing.allocator;
+    const msgs = [_]root.ChatMessage{
+        root.ChatMessage.system("stable system"),
+        root.ChatMessage.user("hello"),
+    };
+    const tools = [_]root.ToolSpec{
+        .{ .name = "file_read", .description = "read a file", .parameters_json = "{}" },
+        .{ .name = "shell", .description = "run a command", .parameters_json = "{}" },
+    };
+    const req = root.ChatRequest{
+        .messages = &msgs,
+        .tools = &tools,
+        .provider_session_id = "6f1d0c4e-7a3c-7c2b-9b1e-0123456789ab",
+    };
+    const body = try buildChatRequestBody(allocator, req, "claude-sonnet-4-5", 0.7);
+    defer allocator.free(body);
+
+    var parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+
+    const sys = obj.get("system").?.array;
+    try std.testing.expectEqual(@as(usize, 1), sys.items.len);
+    const sys_block = sys.items[0].object;
+    try std.testing.expectEqualStrings("text", sys_block.get("type").?.string);
+    try std.testing.expectEqualStrings("stable system", sys_block.get("text").?.string);
+    try std.testing.expectEqualStrings("ephemeral", sys_block.get("cache_control").?.object.get("type").?.string);
+
+    const tool_arr = obj.get("tools").?.array;
+    try std.testing.expectEqual(@as(usize, 2), tool_arr.items.len);
+    try std.testing.expect(tool_arr.items[0].object.get("cache_control") == null);
+    try std.testing.expectEqualStrings("ephemeral", tool_arr.items[1].object.get("cache_control").?.object.get("type").?.string);
+
+    try std.testing.expectEqualStrings("6f1d0c4e-7a3c-7c2b-9b1e-0123456789ab", obj.get("metadata").?.object.get("user_id").?.string);
+
+    const stream_body = try buildStreamingChatRequestBody(allocator, req, "claude-sonnet-4-5", 0.7);
+    defer allocator.free(stream_body);
+    try std.testing.expect(std.mem.indexOf(u8, stream_body, "\"cache_control\":{\"type\":\"ephemeral\"}") != null);
+    try std.testing.expect(std.mem.indexOf(u8, stream_body, "\"stream\":true") != null);
 }

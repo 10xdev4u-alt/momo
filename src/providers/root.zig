@@ -303,6 +303,8 @@ pub const StreamChatResult = struct {
     model: []const u8 = "",
     /// Native tool calls assembled from streamed tool-call deltas (owned).
     tool_calls: []const ToolCall = &.{},
+    /// Signed thinking blocks assembled from Anthropic thinking/signature deltas (owned).
+    reasoning_blocks: []const ReasoningBlock = &.{},
 };
 
 pub fn shouldRecoverPartialStream(accumulated_len: usize, saw_done: bool) bool {
@@ -371,6 +373,10 @@ pub const ChatRequest = struct {
     /// Optional upstream session identifier (for example, the NullClaw session key).
     /// Stateful providers can use this to scope their own resume/context handling.
     session_id: ?[]const u8 = null,
+    /// Stable per-conversation provider session id (persisted per session document).
+    /// Used for provider prompt caching keys (Anthropic metadata.user_id,
+    /// OpenAI user / prompt_cache_key).
+    provider_session_id: ?[]const u8 = null,
     model: []const u8 = "",
     temperature: f64 = 0.7,
     max_tokens: ?u32 = null,

@@ -203,6 +203,60 @@ pub fn freeDetailedMessages(allocator: std.mem.Allocator, entries: []DetailedMes
     allocator.free(entries);
 }
 
+/// One durable transcript entry (see turn_persistence.zig for data_json shapes).
+pub const SessionEntry = struct {
+    id: []const u8,
+    session_id: []const u8,
+    seq: u64,
+    kind: []const u8,
+    origin_node_id: []const u8,
+    sender_json: ?[]const u8,
+    data_json: []const u8,
+    created_at: []const u8,
+
+    pub fn deinit(self: SessionEntry, allocator: std.mem.Allocator) void {
+        allocator.free(self.id);
+        allocator.free(self.session_id);
+        allocator.free(self.kind);
+        allocator.free(self.origin_node_id);
+        if (self.sender_json) |s| allocator.free(s);
+        allocator.free(self.data_json);
+        allocator.free(self.created_at);
+    }
+};
+
+pub fn freeSessionEntries(allocator: std.mem.Allocator, entries: []SessionEntry) void {
+    for (entries) |entry| entry.deinit(allocator);
+    allocator.free(entries);
+}
+
+/// One resumable task row (generation/tool phases).
+pub const SessionTask = struct {
+    id: []const u8,
+    session_id: []const u8,
+    kind: []const u8,
+    state: []const u8,
+    checkpoint_json: ?[]const u8 = null,
+    restarts: u32 = 0,
+    created_at: []const u8 = "",
+    updated_at: []const u8 = "",
+
+    pub fn deinit(self: SessionTask, allocator: std.mem.Allocator) void {
+        allocator.free(self.id);
+        allocator.free(self.session_id);
+        allocator.free(self.kind);
+        allocator.free(self.state);
+        if (self.checkpoint_json) |cp| allocator.free(cp);
+        allocator.free(self.created_at);
+        allocator.free(self.updated_at);
+    }
+};
+
+pub fn freeSessionTasks(allocator: std.mem.Allocator, tasks: []SessionTask) void {
+    for (tasks) |task| task.deinit(allocator);
+    allocator.free(tasks);
+}
+
 // ── SessionStore vtable interface ─────────────────────────────────
 
 pub const SessionStore = struct {
@@ -220,6 +274,16 @@ pub const SessionStore = struct {
         listSessions: ?*const fn (ptr: *anyopaque, allocator: std.mem.Allocator, limit: usize, offset: usize) anyerror![]SessionInfo = null,
         countDetailedMessages: ?*const fn (ptr: *anyopaque, session_id: []const u8) anyerror!u64 = null,
         loadMessagesDetailed: ?*const fn (ptr: *anyopaque, allocator: std.mem.Allocator, session_id: []const u8, limit: usize, offset: usize) anyerror![]DetailedMessageEntry = null,
+        appendSessionEntry: ?*const fn (ptr: *anyopaque, session_id: []const u8, kind: []const u8, data_json: []const u8, sender_json: ?[]const u8) anyerror!SessionEntry = null,
+        updateSessionEntry: ?*const fn (ptr: *anyopaque, entry_id: []const u8, data_json: []const u8) anyerror!void = null,
+        deleteSessionEntry: ?*const fn (ptr: *anyopaque, entry_id: []const u8) anyerror!void = null,
+        clearSessionEntries: ?*const fn (ptr: *anyopaque, session_id: []const u8) anyerror!void = null,
+        loadSessionEntries: ?*const fn (ptr: *anyopaque, allocator: std.mem.Allocator, session_id: []const u8) anyerror![]SessionEntry = null,
+        setSessionDocument: ?*const fn (ptr: *anyopaque, session_id: []const u8, key: []const u8, value_json: []const u8) anyerror!void = null,
+        getSessionDocument: ?*const fn (ptr: *anyopaque, allocator: std.mem.Allocator, session_id: []const u8, key: []const u8) anyerror!?[]u8 = null,
+        saveSessionTask: ?*const fn (ptr: *anyopaque, task: SessionTask) anyerror!void = null,
+        updateSessionTask: ?*const fn (ptr: *anyopaque, task_id: []const u8, state: []const u8, checkpoint_json: ?[]const u8, restarts: u32) anyerror!void = null,
+        listSessionTasks: ?*const fn (ptr: *anyopaque, allocator: std.mem.Allocator, session_id: []const u8, state: ?[]const u8) anyerror![]SessionTask = null,
     };
 
     pub fn saveMessage(self: SessionStore, session_id: []const u8, role: []const u8, content: []const u8) !void {
@@ -266,6 +330,60 @@ pub const SessionStore = struct {
     pub fn loadMessagesDetailed(self: SessionStore, allocator: std.mem.Allocator, session_id: []const u8, limit: usize, offset: usize) ![]DetailedMessageEntry {
         const func = self.vtable.loadMessagesDetailed orelse return error.NotSupported;
         return func(self.ptr, allocator, session_id, limit, offset);
+    }
+
+    pub fn supportsEntries(self: SessionStore) bool {
+        return self.vtable.appendSessionEntry != null and self.vtable.loadSessionEntries != null;
+    }
+
+    pub fn appendEntry(self: SessionStore, session_id: []const u8, kind: []const u8, data_json: []const u8, sender_json: ?[]const u8) !SessionEntry {
+        const func = self.vtable.appendSessionEntry orelse return error.NotSupported;
+        return func(self.ptr, session_id, kind, data_json, sender_json);
+    }
+
+    pub fn updateEntry(self: SessionStore, entry_id: []const u8, data_json: []const u8) !void {
+        const func = self.vtable.updateSessionEntry orelse return error.NotSupported;
+        return func(self.ptr, entry_id, data_json);
+    }
+
+    pub fn deleteEntry(self: SessionStore, entry_id: []const u8) !void {
+        const func = self.vtable.deleteSessionEntry orelse return error.NotSupported;
+        return func(self.ptr, entry_id);
+    }
+
+    pub fn clearEntries(self: SessionStore, session_id: []const u8) !void {
+        const func = self.vtable.clearSessionEntries orelse return error.NotSupported;
+        return func(self.ptr, session_id);
+    }
+
+    pub fn loadEntries(self: SessionStore, allocator: std.mem.Allocator, session_id: []const u8) ![]SessionEntry {
+        const func = self.vtable.loadSessionEntries orelse return error.NotSupported;
+        return func(self.ptr, allocator, session_id);
+    }
+
+    pub fn setDocument(self: SessionStore, session_id: []const u8, key: []const u8, value_json: []const u8) !void {
+        const func = self.vtable.setSessionDocument orelse return error.NotSupported;
+        return func(self.ptr, session_id, key, value_json);
+    }
+
+    pub fn getDocument(self: SessionStore, allocator: std.mem.Allocator, session_id: []const u8, key: []const u8) !?[]u8 {
+        const func = self.vtable.getSessionDocument orelse return null;
+        return func(self.ptr, allocator, session_id, key);
+    }
+
+    pub fn saveTask(self: SessionStore, task: SessionTask) !void {
+        const func = self.vtable.saveSessionTask orelse return error.NotSupported;
+        return func(self.ptr, task);
+    }
+
+    pub fn updateTask(self: SessionStore, task_id: []const u8, state: []const u8, checkpoint_json: ?[]const u8, restarts: u32) !void {
+        const func = self.vtable.updateSessionTask orelse return error.NotSupported;
+        return func(self.ptr, task_id, state, checkpoint_json, restarts);
+    }
+
+    pub fn listTasks(self: SessionStore, allocator: std.mem.Allocator, session_id: []const u8, state: ?[]const u8) ![]SessionTask {
+        const func = self.vtable.listSessionTasks orelse return error.NotSupported;
+        return func(self.ptr, allocator, session_id, state);
     }
 };
 

@@ -472,6 +472,9 @@ pub fn convertToolsAnthropic(buf: *std.ArrayListUnmanaged(u8), allocator: std.me
         try json_util.appendJsonString(buf, allocator, tool.description);
         try buf.appendSlice(allocator, ",\"input_schema\":");
         try buf.appendSlice(allocator, tool.parameters_json);
+        if (i + 1 == tools.len) {
+            try buf.appendSlice(allocator, ",\"cache_control\":{\"type\":\"ephemeral\"}");
+        }
         try buf.append(allocator, '}');
     }
     try buf.append(allocator, ']');
