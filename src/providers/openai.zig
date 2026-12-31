@@ -393,6 +393,12 @@ pub const OpenAiProvider = struct {
         }
 
         try buf.append(allocator, ']');
+        if (request.provider_session_id) |sid| {
+            if (sid.len > 0) {
+                try buf.appendSlice(allocator, ",\"user\":");
+                try root.appendJsonString(&buf, allocator, sid);
+            }
+        }
         try root.appendGenerationFields(&buf, allocator, model, temperature, request.max_tokens, request.reasoning_effort);
 
         if (request.tools) |tools| {
@@ -442,6 +448,12 @@ pub const OpenAiProvider = struct {
         }
 
         try buf.append(allocator, ']');
+        if (request.provider_session_id) |sid| {
+            if (sid.len > 0) {
+                try buf.appendSlice(allocator, ",\"user\":");
+                try root.appendJsonString(&buf, allocator, sid);
+            }
+        }
         try root.appendGenerationFields(&buf, allocator, model, temperature, request.max_tokens, request.reasoning_effort);
 
         if (request.tools) |tools| {

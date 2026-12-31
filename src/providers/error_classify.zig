@@ -432,3 +432,38 @@ test "summarizeKnownApiError captures nested error msg field" {
     try std.testing.expect(std.mem.indexOf(u8, summary, "message=") != null);
     try std.testing.expect(std.mem.indexOf(u8, summary, "image_url") != null);
 }
+
+/// True when a provider failure is transient and the request should be retried
+/// (rate limits, transport errors). Validation errors (400 / ApiError) and
+/// context-length errors are classified separately and are not retryable here.
+pub fn isRetryableErrorName(name: []const u8) bool {
+    const retryable_names = [_][]const u8{
+        "RateLimited",
+        "Timeout",
+        "RequestTimeout",
+        "CurlWaitError",
+        "CurlFailed",
+        "CurlWriteError",
+        "ConnectionRefused",
+        "ConnectionReset",
+        "ConnectionTimedOut",
+        "TemporaryFailure",
+        "ServiceUnavailable",
+        "Overloaded",
+        "ProviderOverloaded",
+        "ProviderFailed",
+        "ProviderUnavailable",
+    };
+    for (retryable_names) |candidate| {
+        if (std.mem.eql(u8, name, candidate)) return true;
+    }
+    return false;
+}
+
+test "isRetryableErrorName classifies rate limits vs validation errors" {
+    try std.testing.expect(isRetryableErrorName("RateLimited"));
+    try std.testing.expect(isRetryableErrorName("CurlWaitError"));
+    try std.testing.expect(!isRetryableErrorName("ApiError"));
+    try std.testing.expect(!isRetryableErrorName("ContextLengthExceeded"));
+    try std.testing.expect(!isRetryableErrorName("ProviderDoesNotSupportVision"));
+}

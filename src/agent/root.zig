@@ -33,6 +33,8 @@ const util = @import("../util.zig");
 const json_util = @import("../json_util.zig");
 const verbose_mod = @import("../verbose.zig");
 const cost_mod = @import("../cost.zig");
+pub const errors = @import("errors.zig");
+const turn_persistence = @import("turn_persistence.zig");
 
 const cache = memory_mod.cache;
 pub const dispatcher = @import("dispatcher.zig");
@@ -234,6 +236,47 @@ pub const DrainCallback = *const fn (ctx: *anyopaque, allocator: std.mem.Allocat
 // ═══════════════════════════════════════════════════════════════════════════
 // Agent
 // ═══════════════════════════════════════════════════════════════════════════
+
+const STREAM_PARTIAL_FLUSH_MS: i64 = 250;
+
+/// Wraps the channel stream callback and persists partial assistant content
+/// on a timer so a crash mid-stream leaves the partial answer in the entry log.
+const StreamPersistCtx = struct {
+    allocator: std.mem.Allocator,
+    store: ?memory_mod.SessionStore,
+    session_key: ?[]const u8,
+    user_cb: providers.StreamCallback,
+    user_ctx: *anyopaque,
+    buf: std.ArrayListUnmanaged(u8) = .empty,
+    entry_id: ?[]u8 = null,
+    last_flush_ms: i64 = 0,
+
+    fn callback(ctx_ptr: *anyopaque, chunk: providers.StreamChunk) void {
+        const self: *StreamPersistCtx = @ptrCast(@alignCast(ctx_ptr));
+        self.user_cb(self.user_ctx, chunk);
+        if (chunk.is_final) return;
+        if (chunk.delta.len == 0) return;
+        self.buf.appendSlice(self.allocator, chunk.delta) catch return;
+        const now = std_compat.time.milliTimestamp();
+        if (self.entry_id == null or now - self.last_flush_ms >= STREAM_PARTIAL_FLUSH_MS) self.flush();
+    }
+
+    fn flush(self: *StreamPersistCtx) void {
+        if (self.buf.items.len == 0) return;
+        const entry = turn_persistence.AssistantEntry{ .text = self.buf.items, .partial = true };
+        if (self.entry_id) |id| {
+            turn_persistence.updateAssistantEntry(self.allocator, self.store, id, entry);
+        } else {
+            self.entry_id = turn_persistence.commitAssistantEntry(self.allocator, self.store, self.session_key, entry);
+        }
+        self.last_flush_ms = std_compat.time.milliTimestamp();
+    }
+
+    fn deinit(self: *StreamPersistCtx) void {
+        self.buf.deinit(self.allocator);
+        if (self.entry_id) |id| self.allocator.free(id);
+    }
+};
 
 pub const Agent = struct {
     const TextPreview = struct {
@@ -515,6 +558,11 @@ pub const Agent = struct {
     stream_callback: ?providers.StreamCallback = null,
     /// Context pointer passed to stream_callback.
     stream_ctx: ?*anyopaque = null,
+    /// Request-phase retry policy (W10).
+    retry_policy: errors.RetryPolicy = .{},
+    /// Stable per-session provider identity for prompt caching / provider session state.
+    provider_session_id: ?[]const u8 = null,
+    provider_session_id_owned: bool = false,
     /// Optional progress hint callback. When set, called on tool_call_start events.
     progress_callback: ?ProgressCallback = null,
     /// Context pointer passed to progress_callback.
@@ -839,6 +887,9 @@ pub const Agent = struct {
         if (self.profile_system_prompt_owned and self.profile_system_prompt != null) self.allocator.free(self.profile_system_prompt.?);
         if (self.workspace_dir_owned) self.allocator.free(self.workspace_dir);
         if (self.system_prompt_model_name) |model| self.allocator.free(model);
+        if (self.provider_session_id_owned) {
+            if (self.provider_session_id) |id| self.allocator.free(id);
+        }
         if (self.shown_sections) |*map| map.deinit();
         if (self.last_route_trace) |trace| self.allocator.free(trace);
         if (self.exec_node_id_owned and self.exec_node_id != null) self.allocator.free(self.exec_node_id.?);
@@ -2215,6 +2266,7 @@ pub const Agent = struct {
             defer if (active_skill_section) |section| self.allocator.free(section);
 
             const use_sections = std.mem.eql(u8, self.prompt_style, "sections");
+            var system_delta_appended = false;
             const full_system = if (use_sections) blk: {
                 var map = try prompt.buildSectionMap(self.allocator, .{
                     .workspace_dir = self.workspace_dir,
@@ -2233,7 +2285,31 @@ pub const Agent = struct {
                 });
                 const prev_map: ?*const sections.SectionMap = if (self.shown_sections != null) &self.shown_sections.? else null;
                 var plan = try sections.planSystemEntry(self.allocator, prev_map, &map);
-                plan.deinit();
+                defer plan.deinit();
+                if (!plan.baseline and prev_map != null and self.history.items.len > 0 and self.history.items[0].role == .system) {
+                    // Positional delta: keep the cached baseline prompt untouched in
+                    // history[0] and append only the changed sections as a system
+                    // update message so the prefix stays cacheable.
+                    var delta_buf: std.ArrayListUnmanaged(u8) = .empty;
+                    defer delta_buf.deinit(self.allocator);
+                    try delta_buf.appendSlice(self.allocator, "<system_update>");
+                    for (plan.entries.items) |entry| {
+                        if (entry.text) |text| {
+                            try delta_buf.appendSlice(self.allocator, text);
+                        } else {
+                            const removed_marker = try std.fmt.allocPrint(self.allocator, "<removed section=\"{s}\"/>", .{entry.key});
+                            defer self.allocator.free(removed_marker);
+                            try delta_buf.appendSlice(self.allocator, removed_marker);
+                        }
+                    }
+                    try delta_buf.appendSlice(self.allocator, "</system_update>");
+                    const update_owned = try delta_buf.toOwnedSlice(self.allocator);
+                    try self.appendOwnedHistoryMessage(.{ .role = .system, .content = update_owned });
+                    if (self.shown_sections) |*old_map| old_map.deinit();
+                    self.shown_sections = map;
+                    system_delta_appended = true;
+                    break :blk try self.allocator.dupe(u8, "");
+                }
                 if (self.shown_sections) |*old_map| old_map.deinit();
                 self.shown_sections = map;
                 break :blk try map.render(self.allocator);
@@ -2285,7 +2361,10 @@ pub const Agent = struct {
 
             // Keep exactly one canonical system prompt at history[0].
             // This allows /model to invalidate and refresh the prompt in place.
-            if (self.history.items.len > 0 and self.history.items[0].role == .system) {
+            // When only a positional delta was appended, history[0] stays as-is.
+            if (system_delta_appended) {
+                self.allocator.free(final_system);
+            } else if (self.history.items.len > 0 and self.history.items[0].role == .system) {
                 self.history.items[0].deinit(self.allocator);
                 self.history.items[0] = .{
                     .role = .system,
@@ -2337,6 +2416,28 @@ pub const Agent = struct {
 
         // Keep the user message retained even if provider/tool steps fail.
         try self.appendOwnedHistoryMessage(.{ .role = .user, .content = enriched });
+
+        // Commit-before-render: user entry + generation task row are durable
+        // before the first provider request of this turn.
+        if (turn_persistence.commitUserEntry(self.allocator, self.session_store, self.memory_session_id, safe_user_message)) |id| self.allocator.free(id);
+        var gen_task_id: ?[]u8 = null;
+        var gen_task_state: []const u8 = "failed";
+        defer if (gen_task_id) |tid| {
+            if (self.session_store) |store| {
+                if (store.vtable.updateSessionTask != null) store.updateTask(tid, gen_task_state, null, 0) catch {};
+            }
+            self.allocator.free(tid);
+        };
+        if (self.memory_session_id) |sid| {
+            if (self.session_store) |store| {
+                if (store.vtable.saveSessionTask != null) {
+                    if (turn_persistence.newId(self.allocator)) |tid| {
+                        store.saveTask(.{ .id = tid, .session_id = sid, .kind = "generation", .state = "running" }) catch {};
+                        gen_task_id = tid;
+                    } else |_| {}
+                }
+            }
+        }
 
         var sys_bytes: usize = 0;
         var hist_bytes: usize = 0;
@@ -2391,6 +2492,7 @@ pub const Agent = struct {
         defer deinitSeenToolCallResults(self.allocator, &seen_tool_call_results);
         while (iteration < self.max_tool_iterations +| injection_followups) : (iteration += 1) {
             if (self.isInterruptRequested()) {
+                gen_task_state = "interrupted";
                 return self.interruptedReply();
             }
 
@@ -2421,204 +2523,76 @@ pub const Agent = struct {
                 turn_max_tokens,
             );
 
-            // Call provider: streaming (no retries, no native tools) or blocking with retry
+            // Request phase: one state machine for streaming and blocking calls.
+            // Retryable failures (rate limits/transport) retry with backoff;
+            // validation errors return immediately; vision/context failures
+            // take their one-shot recovery path.
             var response: ChatResponse = undefined;
-            var response_attempt: u32 = 1;
+            var response_attempt: u32 = 0;
+            var stream_partial_id: ?[]u8 = null;
             providers.clearLastApiErrorDetail();
-            if (is_streaming) {
-                self.recordLlmRequestEvent(turn_model_name, messages);
-                self.logLlmRequest(iteration + 1, 1, turn_model_name, messages, native_tools_enabled, true);
-                const stream_result = self.provider.streamChat(
-                    self.allocator,
-                    .{
-                        .messages = messages,
-                        .session_id = self.memory_session_id,
-                        .model = turn_model_name,
-                        .temperature = self.temperature,
-                        .max_tokens = request_max_tokens,
-                        .tools = if (native_tools_enabled) turn_tool_specs else null,
-                        .timeout_secs = self.message_timeout_secs,
-                        .reasoning_effort = self.reasoning_effort,
-                        .include_reasoning = include_reasoning,
-                    },
-                    turn_model_name,
-                    self.temperature,
-                    self.stream_callback.?,
-                    self.stream_ctx.?,
-                ) catch |err| retry_stream: {
-                    const fail_duration: u64 = @as(u64, @intCast(@max(0, std_compat.time.milliTimestamp() - timer_start)));
-                    self.recordLlmFailureEvent(turn_model_name, fail_duration, @errorName(err));
+            {
+                var active_messages: []ChatMessage = messages;
+                var active_max_tokens: u32 = request_max_tokens;
+                var attempt: u32 = 0;
+                var did_compact_recovery = false;
+                var did_vision_recovery = false;
+                while (true) {
+                    attempt += 1;
+                    response_attempt = attempt;
+                    self.recordLlmRequestEvent(turn_model_name, active_messages);
+                    self.logLlmRequest(iteration + 1, attempt, turn_model_name, active_messages, native_tools_enabled, is_streaming);
+                    const call_timer_start = std_compat.time.milliTimestamp();
 
-                    // Auto-disable vision on first "model does not support vision" error
-                    if (self.auto_disable_vision_on_error and err == error.ProviderDoesNotSupportVision) {
-                        if (self.verbose_level == .on or self.verbose_level == .full) {
-                            log.info("Auto-disabling vision for model {s}", .{turn_model_name});
+                    const call_result: anyerror!ChatResponse = if (is_streaming) blk: {
+                        var persist_ctx: StreamPersistCtx = .{
+                            .allocator = self.allocator,
+                            .store = self.session_store,
+                            .session_key = self.memory_session_id,
+                            .user_cb = self.stream_callback.?,
+                            .user_ctx = self.stream_ctx.?,
+                        };
+                        defer persist_ctx.deinit();
+                        const result = self.provider.streamChat(
+                            self.allocator,
+                            .{
+                                .messages = active_messages,
+                                .session_id = self.memory_session_id,
+                                .provider_session_id = self.provider_session_id,
+                                .model = turn_model_name,
+                                .temperature = self.temperature,
+                                .max_tokens = active_max_tokens,
+                                .tools = if (native_tools_enabled) turn_tool_specs else null,
+                                .timeout_secs = self.message_timeout_secs,
+                                .reasoning_effort = self.reasoning_effort,
+                                .include_reasoning = include_reasoning,
+                            },
+                            turn_model_name,
+                            self.temperature,
+                            StreamPersistCtx.callback,
+                            @ptrCast(&persist_ctx),
+                        ) catch |err| break :blk err;
+                        if (persist_ctx.entry_id) |id| {
+                            stream_partial_id = id;
+                            persist_ctx.entry_id = null;
                         }
-                        try self.markVisionDisabled(turn_model_name);
-                        const retry_msgs = try self.buildProviderMessagesForTurn(arena, turn_model_name, priority_tool);
-                        const retry_max_tokens = self.effectiveMaxTokensForTurn(
-                            retry_msgs,
-                            if (native_tools_enabled) turn_tool_specs else null,
-                            turn_token_limit,
-                            turn_max_tokens,
-                        );
-                        response_attempt = 2;
-                        self.recordLlmRequestEvent(turn_model_name, retry_msgs);
-                        self.logLlmRequest(iteration + 1, 2, turn_model_name, retry_msgs, native_tools_enabled, true);
-                        break :retry_stream self.provider.streamChat(
-                            self.allocator,
-                            .{
-                                .messages = retry_msgs,
-                                .session_id = self.memory_session_id,
-                                .model = turn_model_name,
-                                .temperature = self.temperature,
-                                .max_tokens = retry_max_tokens,
-                                .tools = if (native_tools_enabled) turn_tool_specs else null,
-                                .timeout_secs = self.message_timeout_secs,
-                                .reasoning_effort = self.reasoning_effort,
-                                .include_reasoning = include_reasoning,
-                            },
-                            turn_model_name,
-                            self.temperature,
-                            self.stream_callback.?,
-                            self.stream_ctx.?,
-                        ) catch |retry_err| {
-                            if (turn_route_selection) |selection| try self.markRouteDegraded(selection, retry_err);
-                            self.emitUsageFailure(turn_model_name);
-                            return retry_err;
+                        break :blk ChatResponse{
+                            .content = result.content,
+                            .reasoning_content = result.reasoning_content,
+                            .tool_calls = result.tool_calls,
+                            .reasoning_blocks = result.reasoning_blocks,
+                            .usage = result.usage,
+                            .model = result.model,
                         };
-                    }
-
-                    if (turn_route_selection) |selection| try self.markRouteDegraded(selection, err);
-                    self.emitUsageFailure(turn_model_name);
-                    return err;
-                };
-                response = ChatResponse{
-                    .content = stream_result.content,
-                    .reasoning_content = stream_result.reasoning_content,
-                    .tool_calls = stream_result.tool_calls,
-                    .usage = stream_result.usage,
-                    .model = stream_result.model,
-                };
-            } else {
-                self.recordLlmRequestEvent(turn_model_name, messages);
-                self.logLlmRequest(iteration + 1, 1, turn_model_name, messages, native_tools_enabled, false);
-                response = self.provider.chat(
-                    self.allocator,
-                    .{
-                        .messages = messages,
-                        .session_id = self.memory_session_id,
-                        .model = turn_model_name,
-                        .temperature = self.temperature,
-                        .max_tokens = request_max_tokens,
-                        .tools = if (native_tools_enabled) turn_tool_specs else null,
-                        .timeout_secs = self.message_timeout_secs,
-                        .reasoning_effort = self.reasoning_effort,
-                        .include_reasoning = include_reasoning,
-                    },
-                    turn_model_name,
-                    self.temperature,
-                ) catch |err| retry_blk: {
-                    // Record the failed attempt
-                    const fail_duration: u64 = @as(u64, @intCast(@max(0, std_compat.time.milliTimestamp() - timer_start)));
-                    self.recordLlmFailureEvent(turn_model_name, fail_duration, @errorName(err));
-
-                    // Auto-disable vision on first "model does not support vision" error
-                    if (self.auto_disable_vision_on_error and err == error.ProviderDoesNotSupportVision) {
-                        if (self.verbose_level == .on or self.verbose_level == .full) {
-                            log.info("Auto-disabling vision for model {s}", .{turn_model_name});
-                        }
-                        try self.markVisionDisabled(turn_model_name);
-                        const retry_msgs = try self.buildProviderMessagesForTurn(arena, turn_model_name, priority_tool);
-                        const retry_max_tokens = self.effectiveMaxTokensForTurn(
-                            retry_msgs,
-                            if (native_tools_enabled) turn_tool_specs else null,
-                            turn_token_limit,
-                            turn_max_tokens,
-                        );
-                        response_attempt = 2;
-                        self.recordLlmRequestEvent(turn_model_name, retry_msgs);
-                        self.logLlmRequest(iteration + 1, 2, turn_model_name, retry_msgs, native_tools_enabled, false);
-                        break :retry_blk self.provider.chat(
-                            self.allocator,
-                            .{
-                                .messages = retry_msgs,
-                                .session_id = self.memory_session_id,
-                                .model = turn_model_name,
-                                .temperature = self.temperature,
-                                .max_tokens = retry_max_tokens,
-                                .tools = if (native_tools_enabled) turn_tool_specs else null,
-                                .timeout_secs = self.message_timeout_secs,
-                                .reasoning_effort = self.reasoning_effort,
-                                .include_reasoning = include_reasoning,
-                            },
-                            turn_model_name,
-                            self.temperature,
-                        ) catch |retry_err| {
-                            if (turn_route_selection) |selection| try self.markRouteDegraded(selection, retry_err);
-                            self.emitUsageFailure(turn_model_name);
-                            return retry_err;
-                        };
-                    }
-
-                    // Context exhaustion: compact immediately before first retry
-                    const err_name = @errorName(err);
-                    if (providers.reliable.isContextExhausted(err_name) and
-                        self.history.items.len > compaction.CONTEXT_RECOVERY_MIN_HISTORY and
-                        self.forceCompressHistory())
-                    {
-                        self.context_was_compacted = true;
-                        const recovery_msgs = self.buildProviderMessagesForTurn(arena, turn_model_name, priority_tool) catch |prep_err| return prep_err;
-                        const recovery_max_tokens = self.effectiveMaxTokensForTurn(
-                            recovery_msgs,
-                            if (native_tools_enabled) turn_tool_specs else null,
-                            turn_token_limit,
-                            turn_max_tokens,
-                        );
-                        response_attempt = 2;
-                        self.recordLlmRequestEvent(turn_model_name, recovery_msgs);
-                        self.logLlmRequest(iteration + 1, 2, turn_model_name, recovery_msgs, native_tools_enabled, false);
-                        break :retry_blk self.provider.chat(
-                            self.allocator,
-                            .{
-                                .messages = recovery_msgs,
-                                .session_id = self.memory_session_id,
-                                .model = turn_model_name,
-                                .temperature = self.temperature,
-                                .max_tokens = recovery_max_tokens,
-                                .tools = if (native_tools_enabled) turn_tool_specs else null,
-                                .timeout_secs = self.message_timeout_secs,
-                                .reasoning_effort = self.reasoning_effort,
-                                .include_reasoning = include_reasoning,
-                            },
-                            turn_model_name,
-                            self.temperature,
-                        ) catch |retry_after_compact_err| {
-                            if (turn_route_selection) |selection| try self.markRouteDegraded(selection, retry_after_compact_err);
-                            self.emitUsageFailure(turn_model_name);
-                            return retry_after_compact_err;
-                        };
-                    }
-
-                    if (self.routeShouldBeDegraded(err)) {
-                        if (turn_route_selection) |selection| try self.markRouteDegraded(selection, err);
-                        self.emitUsageFailure(turn_model_name);
-                        return err;
-                    }
-
-                    // Retry once
-                    std_compat.thread.sleep(500 * std.time.ns_per_ms);
-                    response_attempt = 2;
-                    self.recordLlmRequestEvent(turn_model_name, messages);
-                    self.logLlmRequest(iteration + 1, 2, turn_model_name, messages, native_tools_enabled, false);
-                    break :retry_blk self.provider.chat(
+                    } else self.provider.chat(
                         self.allocator,
                         .{
-                            .messages = messages,
+                            .messages = active_messages,
                             .session_id = self.memory_session_id,
+                            .provider_session_id = self.provider_session_id,
                             .model = turn_model_name,
                             .temperature = self.temperature,
-                            .max_tokens = request_max_tokens,
+                            .max_tokens = active_max_tokens,
                             .tools = if (native_tools_enabled) turn_tool_specs else null,
                             .timeout_secs = self.message_timeout_secs,
                             .reasoning_effort = self.reasoning_effort,
@@ -2626,47 +2600,63 @@ pub const Agent = struct {
                         },
                         turn_model_name,
                         self.temperature,
-                    ) catch |retry_err| {
-                        // Context exhaustion recovery: if we have enough history,
-                        // force-compress and retry once more
-                        if (self.history.items.len > compaction.CONTEXT_RECOVERY_MIN_HISTORY and self.forceCompressHistory()) {
-                            self.context_was_compacted = true;
-                            const recovery_msgs = self.buildProviderMessagesForTurn(arena, turn_model_name, priority_tool) catch |prep_err| return prep_err;
-                            const recovery_max_tokens = self.effectiveMaxTokensForTurn(
-                                recovery_msgs,
+                    );
+
+                    if (call_result) |ok_response| {
+                        response = ok_response;
+                        break;
+                    } else |err| {
+                        const fail_duration: u64 = @as(u64, @intCast(@max(0, std_compat.time.milliTimestamp() - call_timer_start)));
+                        self.recordLlmFailureEvent(turn_model_name, fail_duration, @errorName(err));
+
+                        // Auto-disable vision on first "model does not support vision" error.
+                        if (self.auto_disable_vision_on_error and err == error.ProviderDoesNotSupportVision and !did_vision_recovery) {
+                            did_vision_recovery = true;
+                            if (self.verbose_level == .on or self.verbose_level == .full) {
+                                log.info("Auto-disabling vision for model {s}", .{turn_model_name});
+                            }
+                            try self.markVisionDisabled(turn_model_name);
+                            active_messages = try self.buildProviderMessagesForTurn(arena, turn_model_name, priority_tool);
+                            active_max_tokens = self.effectiveMaxTokensForTurn(
+                                active_messages,
                                 if (native_tools_enabled) turn_tool_specs else null,
                                 turn_token_limit,
                                 turn_max_tokens,
                             );
-                            response_attempt = 3;
-                            self.recordLlmRequestEvent(turn_model_name, recovery_msgs);
-                            self.logLlmRequest(iteration + 1, 3, turn_model_name, recovery_msgs, native_tools_enabled, false);
-                            break :retry_blk self.provider.chat(
-                                self.allocator,
-                                .{
-                                    .messages = recovery_msgs,
-                                    .session_id = self.memory_session_id,
-                                    .model = turn_model_name,
-                                    .temperature = self.temperature,
-                                    .max_tokens = recovery_max_tokens,
-                                    .tools = if (native_tools_enabled) turn_tool_specs else null,
-                                    .timeout_secs = self.message_timeout_secs,
-                                    .reasoning_effort = self.reasoning_effort,
-                                    .include_reasoning = include_reasoning,
-                                },
-                                turn_model_name,
-                                self.temperature,
-                            ) catch |retry_after_compact_err| {
-                                if (turn_route_selection) |selection| try self.markRouteDegraded(selection, retry_after_compact_err);
-                                self.emitUsageFailure(turn_model_name);
-                                return retry_after_compact_err;
-                            };
+                            continue;
                         }
-                        if (turn_route_selection) |selection| try self.markRouteDegraded(selection, retry_err);
+
+                        // Context exhaustion: force-compact and retry once.
+                        if (!did_compact_recovery and providers.reliable.isContextExhausted(@errorName(err)) and
+                            self.history.items.len > compaction.CONTEXT_RECOVERY_MIN_HISTORY and
+                            self.forceCompressHistory())
+                        {
+                            did_compact_recovery = true;
+                            self.context_was_compacted = true;
+                            active_messages = try self.buildProviderMessagesForTurn(arena, turn_model_name, priority_tool);
+                            active_max_tokens = self.effectiveMaxTokensForTurn(
+                                active_messages,
+                                if (native_tools_enabled) turn_tool_specs else null,
+                                turn_token_limit,
+                                turn_max_tokens,
+                            );
+                            continue;
+                        }
+
+                        if (errors.isRetryable(err) and self.retry_policy.enabled and attempt <= self.retry_policy.max_retries) {
+                            const delay_ms = self.retry_policy.delayMs(attempt);
+                            log.warn("provider request failed ({s}); retry {d}/{d} in {d} ms", .{ @errorName(err), attempt, self.retry_policy.max_retries, delay_ms });
+                            errors.sleepMs(delay_ms);
+                            continue;
+                        }
+
+                        if (self.routeShouldBeDegraded(err)) {
+                            if (turn_route_selection) |selection| try self.markRouteDegraded(selection, err);
+                        }
                         self.emitUsageFailure(turn_model_name);
-                        return retry_err;
-                    };
-                };
+                        return err;
+                    }
+                }
             }
             self.logLlmResponse(iteration + 1, response_attempt, &response);
 
@@ -2845,6 +2835,24 @@ pub const Agent = struct {
                     .content = try self.dupeForHistory(display_text),
                 });
 
+                if (turn_persistence.commitAssistantEntry(self.allocator, self.session_store, self.memory_session_id, .{
+                    .text = display_text,
+                    .reasoning = response.reasoning_content orelse "",
+                    .reasoning_blocks = response.reasoning_blocks,
+                    .usage = .{
+                        .prompt_tokens = response.usage.prompt_tokens,
+                        .completion_tokens = response.usage.completion_tokens,
+                        .total_tokens = response.usage.total_tokens,
+                    },
+                    .stop_reason = "stop",
+                })) |entry_id| self.allocator.free(entry_id);
+                if (stream_partial_id) |pid| {
+                    turn_persistence.deleteEntry(self.session_store, pid);
+                    self.allocator.free(pid);
+                    stream_partial_id = null;
+                }
+                gen_task_state = "done";
+
                 // Auto-compaction before hard trimming to preserve context.
                 self.last_turn_compacted = self.maybeAutoCompactHistory();
                 self.trimHistory();
@@ -2939,6 +2947,27 @@ pub const Agent = struct {
             }
             try self.appendOwnedHistoryMessage(assistant_history_msg);
 
+            {
+                const committed = self.history.items[self.history.items.len - 1];
+                if (turn_persistence.commitAssistantEntry(self.allocator, self.session_store, self.memory_session_id, .{
+                    .text = display_text,
+                    .reasoning = response.reasoning_content orelse "",
+                    .tool_calls = committed.tool_calls,
+                    .reasoning_blocks = committed.reasoning_blocks,
+                    .usage = .{
+                        .prompt_tokens = response.usage.prompt_tokens,
+                        .completion_tokens = response.usage.completion_tokens,
+                        .total_tokens = response.usage.total_tokens,
+                    },
+                    .stop_reason = "tool_calls",
+                })) |entry_id| self.allocator.free(entry_id);
+                if (stream_partial_id) |pid| {
+                    turn_persistence.deleteEntry(self.session_store, pid);
+                    self.allocator.free(pid);
+                    stream_partial_id = null;
+                }
+            }
+
             // Execute each tool call
             var results_buf: std.ArrayListUnmanaged(ToolExecutionResult) = .empty;
             defer results_buf.deinit(self.allocator);
@@ -3029,6 +3058,7 @@ pub const Agent = struct {
                     }
                     try self.appendNativeInterruptResults(arena, parsed_calls, partial);
                     self.freeResponseFields(&response);
+                    gen_task_state = "interrupted";
                     return self.interruptedReply();
                 }
                 for (parsed_calls, 0..) |call, idx| {
@@ -3076,6 +3106,7 @@ pub const Agent = struct {
                 if (self.isInterruptRequested()) {
                     if (native_path) try self.appendNativeInterruptResults(arena, parsed_calls, results_buf.items);
                     self.freeResponseFields(&response);
+                    gen_task_state = "interrupted";
                     return self.interruptedReply();
                 }
 
@@ -3176,6 +3207,7 @@ pub const Agent = struct {
                         .tool_call_id = try self.allocator.dupe(u8, call_id),
                         .name = try self.allocator.dupe(u8, res.name),
                     });
+                    if (turn_persistence.commitToolResultEntry(self.allocator, self.session_store, self.memory_session_id, call_id, res.name, content_copy, !res.success)) |entry_id| self.allocator.free(entry_id);
                 }
             } else {
                 // XML fallback: format tool results as text, add reflection prompt, and add to history
@@ -6200,6 +6232,7 @@ test "turn does not retry immediately on rate limit" {
         .auto_save = false,
         .history = .empty,
         .has_system_prompt = true,
+        .retry_policy = .{ .enabled = true, .max_retries = 3, .base_delay_ms = 0, .max_delay_ms = 0 },
     };
     defer agent.deinit();
 
@@ -6211,8 +6244,9 @@ test "turn does not retry immediately on rate limit" {
         .content = try allocator.dupe(u8, "sys"),
     });
 
+    // W10 retry policy: a 429 is retried max_retries times (1 initial + 3 retries).
     try std.testing.expectError(error.RateLimited, agent.turn("hello"));
-    try std.testing.expectEqual(@as(u32, 1), state.calls);
+    try std.testing.expectEqual(@as(u32, 4), state.calls);
 }
 
 test "turn still retries non-rate-limited provider failures once" {
@@ -6274,6 +6308,7 @@ test "turn still retries non-rate-limited provider failures once" {
         .auto_save = false,
         .history = .empty,
         .has_system_prompt = true,
+        .retry_policy = .{ .enabled = true, .max_retries = 3, .base_delay_ms = 0, .max_delay_ms = 0 },
     };
     defer agent.deinit();
 
@@ -6287,7 +6322,7 @@ test "turn still retries non-rate-limited provider failures once" {
     });
 
     try std.testing.expectError(error.ProviderFailed, agent.turn("hello"));
-    try std.testing.expectEqual(@as(u32, 2), state.calls);
+    try std.testing.expectEqual(@as(u32, 4), state.calls);
 }
 
 test "turn records llm request for immediate context-compaction retry" {

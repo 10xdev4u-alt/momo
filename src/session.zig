@@ -122,6 +122,27 @@ test "safeMessageLogPreview redacts PII" {
     try testing.expect(std.mem.indexOf(u8, preview.slice, "[EMAIL_1]") != null);
 }
 
+fn loadOrCreateProviderSessionId(store: memory_mod.SessionStore, allocator: std.mem.Allocator, session_key: []const u8) ?[]u8 {
+    if (store.getDocument(allocator, session_key, "provider_session_id") catch null) |raw| {
+        defer allocator.free(raw);
+        const parsed = std.json.parseFromSlice(std.json.Value, allocator, raw, .{}) catch null;
+        if (parsed) |p| {
+            defer p.deinit();
+            if (p.value == .string and p.value.string.len > 0) {
+                return allocator.dupe(u8, p.value.string) catch null;
+            }
+        }
+    }
+    const generated = turn_persistence.newId(allocator) catch return null;
+    const json = std.json.Stringify.valueAlloc(allocator, generated, .{}) catch {
+        allocator.free(generated);
+        return null;
+    };
+    defer allocator.free(json);
+    store.setDocument(session_key, "provider_session_id", json) catch {};
+    return generated;
+}
+
 fn estimateRestoredSessionTokens(entries: []const memory_mod.MessageEntry) u64 {
     var total: u64 = 0;
     for (entries) |entry| {
@@ -1483,19 +1504,56 @@ pub const SessionManager = struct {
         key_owned_by_session = true;
         session_initialized = true;
 
-        // Restore persisted conversation history from session store
+        // Restore persisted conversation history from session store.
+        // Prefer the durable entry log (full tool calls/results/reasoning);
+        // fall back to legacy `messages` rows for pre-Phase-2 databases.
         if (selected_session_store) |store| {
-            const maybe_entries = store.loadMessages(self.allocator, session_key) catch null;
-            if (maybe_entries) |entries| {
-                defer memory_mod.freeMessages(self.allocator, entries);
-                if (entries.len > 0) {
-                    restorePersistedSessionState(session, entries);
+            var restored_from_entries = false;
+            var entry_total_tokens: u64 = 0;
+            if (store.supportsEntries()) {
+                _ = turn_persistence.recoverInterruptedTasks(store, self.allocator, session_key);
+                const maybe_rows = store.loadEntries(self.allocator, session_key) catch null;
+                if (maybe_rows) |rows| {
+                    defer memory_mod.freeSessionEntries(self.allocator, rows);
+                    if (rows.len > 0) {
+                        if (turn_persistence.replayEntries(self.allocator, rows)) |state| {
+                            restored_from_entries = true;
+                            entry_total_tokens = state.total_tokens;
+                            for (state.messages) |msg| {
+                                session.agent.history.append(self.allocator, msg) catch {
+                                    msg.deinit(self.allocator);
+                                };
+                            }
+                            self.allocator.free(state.messages);
+                        } else |_| {}
+                    }
                 }
+            }
+
+            if (!restored_from_entries) {
+                const maybe_entries = store.loadMessages(self.allocator, session_key) catch null;
+                if (maybe_entries) |entries| {
+                    defer memory_mod.freeMessages(self.allocator, entries);
+                    if (entries.len > 0) {
+                        restorePersistedSessionState(session, entries);
+                    }
+                    if (try store.loadUsage(session_key)) |total_tokens| {
+                        session.agent.total_tokens = total_tokens;
+                    } else if (entries.len > 0) {
+                        session.agent.total_tokens = estimateRestoredSessionTokens(entries);
+                    }
+                }
+            } else {
                 if (try store.loadUsage(session_key)) |total_tokens| {
                     session.agent.total_tokens = total_tokens;
-                } else if (entries.len > 0) {
-                    session.agent.total_tokens = estimateRestoredSessionTokens(entries);
+                } else if (entry_total_tokens > 0) {
+                    session.agent.total_tokens = entry_total_tokens;
                 }
+            }
+
+            if (store.supportsEntries()) {
+                session.agent.provider_session_id = loadOrCreateProviderSessionId(store, self.allocator, session_key);
+                session.agent.provider_session_id_owned = session.agent.provider_session_id != null;
             }
         }
 
@@ -1761,6 +1819,7 @@ pub const SessionManager = struct {
             if (turn_input.clear_session) {
                 store.clearMessages(session_key) catch {};
                 store.clearAutoSaved(session_key) catch {};
+                store.clearEntries(session_key) catch {};
             }
             if (agent_mod.commands.persistedRuntimeCommand(content)) |runtime_command| {
                 store.saveMessage(session_key, RUNTIME_COMMAND_ROLE, runtime_command) catch {};
@@ -4546,9 +4605,17 @@ test "processMessage refreshes system prompt when conversation context is cleare
     defer testing.allocator.free(resp2);
 
     try testing.expect(session.agent.history.items.len > 0);
+    // Positional delta: history[0] keeps the cached baseline prompt, and a
+    // system update message tells the model the section was removed.
     const sys2 = session.agent.history.items[0].content;
-    try testing.expect(std.mem.indexOf(u8, sys2, "## Conversation Context") == null);
-    try testing.expect(std.mem.indexOf(u8, sys2, sender_uuid) == null);
+    try testing.expect(std.mem.indexOf(u8, sys2, "## Conversation Context") != null);
+    var found_removal = false;
+    for (session.agent.history.items[1..]) |msg| {
+        if (msg.role == .system and std.mem.indexOf(u8, msg.content, "<removed section=\"conversation_context\"/>") != null) {
+            found_removal = true;
+        }
+    }
+    try testing.expect(found_removal);
 }
 
 test "setTurnToolContext prefers delivery chat target over direct peer session id" {
