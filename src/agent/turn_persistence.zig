@@ -477,7 +477,7 @@ pub fn replayEntries(allocator: std.mem.Allocator, entries: []const memory_mod.S
 
         if (std.mem.eql(u8, e.kind, "user")) {
             const text = (jsonString(allocator, obj, "text") catch null) orelse try allocator.dupe(u8, "");
-            try messages.append(allocator, .{ .role = .user, .content = text });
+            try messages.append(allocator, .{ .role = .user, .content = text, .entry_id = try allocator.dupe(u8, e.id) });
         } else if (std.mem.eql(u8, e.kind, "assistant")) {
             _ = jsonBool(obj, "partial", false);
             const text = (jsonString(allocator, obj, "text") catch null) orelse try allocator.dupe(u8, "");
@@ -505,9 +505,11 @@ pub fn replayEntries(allocator: std.mem.Allocator, entries: []const memory_mod.S
                     }
                 }
             }
+            var prompt_tokens: u32 = 0;
             if (obj.get("usage")) |usage_val| {
                 if (usage_val == .object) {
                     total_tokens += parseIntField(usage_val.object, "total_tokens");
+                    prompt_tokens = parseIntField(usage_val.object, "prompt_tokens");
                 }
             }
             const owned_calls = try calls.toOwnedSlice(allocator);
@@ -517,6 +519,8 @@ pub fn replayEntries(allocator: std.mem.Allocator, entries: []const memory_mod.S
                 .content = text,
                 .tool_calls = owned_calls,
                 .reasoning_blocks = owned_blocks,
+                .usage_prompt_tokens = prompt_tokens,
+                .entry_id = try allocator.dupe(u8, e.id),
             });
             for (owned_calls) |call| {
                 if (call.id.len == 0) continue;
@@ -547,6 +551,7 @@ pub fn replayEntries(allocator: std.mem.Allocator, entries: []const memory_mod.S
                 .content = output,
                 .tool_call_id = call_id,
                 .name = name,
+                .entry_id = try allocator.dupe(u8, e.id),
             });
         }
     }

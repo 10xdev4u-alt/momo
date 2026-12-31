@@ -279,6 +279,8 @@ test "buildSubagentSystemPrompt includes installed skills before tool instructio
     const skills_idx = std.mem.indexOf(u8, prompt, "## Skills") orelse return error.TestUnexpectedResult;
     const tools_idx = std.mem.indexOf(u8, prompt, "## Tool Use Protocol") orelse return error.TestUnexpectedResult;
 
-    try std.testing.expect(std.mem.indexOf(u8, prompt, "Always stage before committing.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "<name>commit</name>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "skill_read") != null);
+    try std.testing.expect(std.mem.indexOf(u8, prompt, "Always stage before committing.") == null);
     try std.testing.expect(skills_idx < tools_idx);
 }

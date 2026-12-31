@@ -428,6 +428,14 @@ pub const AgentConfig = struct {
     compaction_keep_recent: u32 = 20,
     compaction_max_summary_chars: u32 = 2_000,
     compaction_max_source_chars: u32 = 12_000,
+    /// Pre-request compaction threshold reserve (scaled down for small windows).
+    compaction_reserve_tokens: u64 = 16_384,
+    /// Token budget for the kept recent tail after compaction.
+    compaction_keep_recent_tokens: u64 = 20_000,
+    /// Optional summarizer model override; empty = same model as the agent.
+    compaction_model: []const u8 = "",
+    /// Offer history_search/history_read tools and the `history` prompt section.
+    history_tools: bool = true,
     /// Include emoji prefixes in `/status` output.
     status_show_emojis: bool = true,
     /// Max seconds to wait for an LLM HTTP response (curl --max-time). 0 = no limit.
@@ -1326,6 +1334,10 @@ pub const MemoryConfig = struct {
     database_path: []const u8 = "",
     instance_id: []const u8 = "",
     auto_save: bool = true,
+    /// Per-message memory recall prefix: "auto" (inject), "off", or "on_demand" (tools only).
+    recall_injection: []const u8 = "auto",
+    /// Character budget for injected memory recall context.
+    recall_max_chars: u32 = 2_000,
     citations: []const u8 = "auto",
     search: MemorySearchConfig = .{},
     qmd: MemoryQmdConfig = .{},

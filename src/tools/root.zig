@@ -86,6 +86,22 @@ pub fn threadMemorySessionId() ?[]const u8 {
     return tls_memory_session_id;
 }
 
+threadlocal var tls_history_store: ?@import("../memory/root.zig").SessionStore = null;
+threadlocal var tls_history_key: ?[]const u8 = null;
+
+pub fn setThreadHistorySession(store: ?@import("../memory/root.zig").SessionStore, key: ?[]const u8) void {
+    tls_history_store = store;
+    tls_history_key = key;
+}
+
+pub fn threadHistoryStore() ?@import("../memory/root.zig").SessionStore {
+    return tls_history_store;
+}
+
+pub fn threadHistoryKey() ?[]const u8 {
+    return tls_history_key;
+}
+
 /// Never settable from tool arguments -- those come from the LLM.
 threadlocal var tls_approved_exec_command: ?[]const u8 = null;
 
@@ -113,6 +129,10 @@ pub const memory_store = @import("memory_store.zig");
 pub const memory_recall = @import("memory_recall.zig");
 pub const memory_list = @import("memory_list.zig");
 pub const memory_forget = @import("memory_forget.zig");
+pub const memory_search = @import("memory_search.zig");
+pub const memory_read = @import("memory_read.zig");
+pub const history_tools = @import("history_tools.zig");
+pub const skill_read = @import("skill_read.zig");
 pub const schedule = @import("schedule.zig");
 pub const delegate = @import("delegate.zig");
 pub const browser = @import("browser.zig");
@@ -538,6 +558,27 @@ pub fn allTools(
     mft.* = .{};
     try list.append(allocator, mft.tool());
 
+    const msr = try allocator.create(memory_search.MemorySearchTool);
+    msr.* = .{};
+    try list.append(allocator, msr.tool());
+
+    const mrd = try allocator.create(memory_read.MemoryReadTool);
+    mrd.* = .{};
+    try list.append(allocator, mrd.tool());
+
+    // Durable transcript history tools (Phase 3)
+    const hst = try allocator.create(history_tools.HistorySearchTool);
+    hst.* = .{};
+    try list.append(allocator, hst.tool());
+
+    const hrt = try allocator.create(history_tools.HistoryReadTool);
+    hrt.* = .{};
+    try list.append(allocator, hrt.tool());
+
+    const skt = try allocator.create(skill_read.SkillReadTool);
+    skt.* = .{ .workspace_dir = workspace_dir };
+    try list.append(allocator, skt.tool());
+
     // Delegate and schedule tools
     const dlt = try allocator.create(delegate.DelegateTool);
     dlt.* = .{
@@ -659,6 +700,12 @@ pub fn bindMemoryTools(tools: []const Tool, memory: ?Memory) void {
         } else if (t.vtable == &memory_forget.MemoryForgetTool.vtable) {
             const mt: *memory_forget.MemoryForgetTool = @ptrCast(@alignCast(t.ptr));
             mt.memory = memory;
+        } else if (t.vtable == &memory_search.MemorySearchTool.vtable) {
+            const mt: *memory_search.MemorySearchTool = @ptrCast(@alignCast(t.ptr));
+            mt.memory = memory;
+        } else if (t.vtable == &memory_read.MemoryReadTool.vtable) {
+            const mt: *memory_read.MemoryReadTool = @ptrCast(@alignCast(t.ptr));
+            mt.memory = memory;
         }
     }
 }
@@ -675,6 +722,9 @@ pub fn bindMemoryRuntime(tools: []const Tool, mem_rt: ?*memory_mod.MemoryRuntime
             mt.mem_rt = mem_rt;
         } else if (t.vtable == &memory_forget.MemoryForgetTool.vtable) {
             const mt: *memory_forget.MemoryForgetTool = @ptrCast(@alignCast(t.ptr));
+            mt.mem_rt = mem_rt;
+        } else if (t.vtable == &memory_search.MemorySearchTool.vtable) {
+            const mt: *memory_search.MemorySearchTool = @ptrCast(@alignCast(t.ptr));
             mt.mem_rt = mem_rt;
         }
     }
@@ -969,8 +1019,9 @@ test "all tools includes extras when enabled" {
     //        file_read_hashed, file_edit_hashed, git, image_info, calculator,
     //        sqlite_query, anonymize_text, memory_store, memory_recall,
     //        memory_list, memory_forget, delegate, schedule, spawn, pushover,
-    //        http_request, web_search, web_fetch, browser = 25
-    try std.testing.expectEqual(@as(usize, 25), tools.len);
+    //        http_request, web_search, web_fetch, browser, memory_search,
+    //        memory_read, history_search, history_read, skill_read = 30
+    try std.testing.expectEqual(@as(usize, 30), tools.len);
 }
 
 test "all tools excludes extras when disabled" {
@@ -980,8 +1031,10 @@ test "all tools excludes extras when disabled" {
     // Order: shell, file_read, file_write, file_edit, file_append, file_delete,
     //        file_read_hashed, file_edit_hashed, git, image_info, calculator,
     //        sqlite_query, anonymize_text, memory_store, memory_recall,
-    //        memory_list, memory_forget, delegate, schedule, spawn = 20
-    try std.testing.expectEqual(@as(usize, 20), tools.len);
+    //        memory_list, memory_forget, memory_search, memory_read,
+    //        history_search, history_read, skill_read, delegate, schedule,
+    //        spawn = 25
+    try std.testing.expectEqual(@as(usize, 25), tools.len);
 }
 
 test "all tools apply configured descriptions and enabled filters" {
@@ -1007,7 +1060,7 @@ test "all tools apply configured descriptions and enabled filters" {
 
     try std.testing.expect(!saw_shell);
     try std.testing.expect(saw_file_read);
-    try std.testing.expectEqual(@as(usize, 19), tools.len);
+    try std.testing.expectEqual(@as(usize, 24), tools.len);
 }
 
 test "all tools defers shell sandbox initialization by default" {

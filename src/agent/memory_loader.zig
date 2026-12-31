@@ -90,6 +90,16 @@ pub fn loadContext(
     user_message: []const u8,
     session_id: ?[]const u8,
 ) ![]const u8 {
+    return loadContextBudgeted(allocator, mem, user_message, session_id, MAX_CONTEXT_BYTES);
+}
+
+pub fn loadContextBudgeted(
+    allocator: std.mem.Allocator,
+    mem: Memory,
+    user_message: []const u8,
+    session_id: ?[]const u8,
+    max_context_bytes: usize,
+) ![]const u8 {
     const scoped_entries = mem.recall(allocator, user_message, SCOPED_RECALL_CANDIDATE_LIMIT, session_id) catch {
         return try allocator.dupe(u8, "");
     };
@@ -114,17 +124,17 @@ pub fn loadContext(
                 wrote_header = true;
             }
             // Truncate individual entry content to prevent a single large memory from blowing the budget
-            const content = util.truncateUtf8(entry.content, MAX_CONTEXT_BYTES / 2);
+            const content = util.truncateUtf8(entry.content, max_context_bytes / 2);
             const sanitized = try sanitizeMemoryText(allocator, content);
             defer allocator.free(sanitized);
             try w.print("- {s}: {s}\n", .{ entry.key, sanitized });
             appended += 1;
-            if (appended >= DEFAULT_RECALL_LIMIT or buf.items.len >= MAX_CONTEXT_BYTES) break;
+            if (appended >= DEFAULT_RECALL_LIMIT or buf.items.len >= max_context_bytes) break;
         }
-        if (appended >= DEFAULT_RECALL_LIMIT or buf.items.len >= MAX_CONTEXT_BYTES) break;
+        if (appended >= DEFAULT_RECALL_LIMIT or buf.items.len >= max_context_bytes) break;
     }
 
-    if (appended < DEFAULT_RECALL_LIMIT and buf.items.len < MAX_CONTEXT_BYTES and session_id != null) {
+    if (appended < DEFAULT_RECALL_LIMIT and buf.items.len < max_context_bytes and session_id != null) {
         // When scoped recall is enabled, also include global (session_id = null)
         // memory so long-term facts from memory_store remain visible in session chats.
         const global_entries = mem.recall(allocator, user_message, GLOBAL_RECALL_CANDIDATE_LIMIT, null) catch null;
@@ -141,12 +151,12 @@ pub fn loadContext(
                     try w.writeAll("[Memory context]\n");
                     wrote_header = true;
                 }
-                const content = util.truncateUtf8(entry.content, MAX_CONTEXT_BYTES / 2);
+                const content = util.truncateUtf8(entry.content, max_context_bytes / 2);
                 const sanitized = try sanitizeMemoryText(allocator, content);
                 defer allocator.free(sanitized);
                 try w.print("- {s}: {s}\n", .{ entry.key, sanitized });
                 appended += 1;
-                if (appended >= DEFAULT_RECALL_LIMIT or buf.items.len >= MAX_CONTEXT_BYTES) break;
+                if (appended >= DEFAULT_RECALL_LIMIT or buf.items.len >= max_context_bytes) break;
             }
         }
     }
@@ -167,6 +177,16 @@ pub fn loadContextWithRuntime(
     rt: *MemoryRuntime,
     user_message: []const u8,
     session_id: ?[]const u8,
+) ![]const u8 {
+    return loadContextWithRuntimeBudgeted(allocator, rt, user_message, session_id, MAX_CONTEXT_BYTES);
+}
+
+pub fn loadContextWithRuntimeBudgeted(
+    allocator: std.mem.Allocator,
+    rt: *MemoryRuntime,
+    user_message: []const u8,
+    session_id: ?[]const u8,
+    max_context_bytes: usize,
 ) ![]const u8 {
     const scoped_candidates = rt.search(allocator, user_message, SCOPED_RECALL_CANDIDATE_LIMIT, session_id) catch {
         return try allocator.dupe(u8, "");
@@ -197,14 +217,14 @@ pub fn loadContextWithRuntime(
                 try w.writeAll("[Memory context]\n");
                 wrote_header = true;
             }
-            const snippet = util.truncateUtf8(cand.snippet, MAX_CONTEXT_BYTES / 2);
+            const snippet = util.truncateUtf8(cand.snippet, max_context_bytes / 2);
             const sanitized = try sanitizeMemoryText(allocator, snippet);
             defer allocator.free(sanitized);
             try w.print("- {s}: {s}\n", .{ cand.key, sanitized });
             appended += 1;
-            if (appended >= DEFAULT_RECALL_LIMIT or buf.items.len >= MAX_CONTEXT_BYTES) break;
+            if (appended >= DEFAULT_RECALL_LIMIT or buf.items.len >= max_context_bytes) break;
         }
-        if (appended < DEFAULT_RECALL_LIMIT and buf.items.len < MAX_CONTEXT_BYTES) {
+        if (appended < DEFAULT_RECALL_LIMIT and buf.items.len < max_context_bytes) {
             if (scoped_fallback_entries) |entries| {
                 for (entries) |entry| {
                     if (containsCandidateKey(scoped_candidates, entry.key)) continue;
@@ -214,19 +234,19 @@ pub fn loadContextWithRuntime(
                         try w.writeAll("[Memory context]\n");
                         wrote_header = true;
                     }
-                    const content = util.truncateUtf8(entry.content, MAX_CONTEXT_BYTES / 2);
+                    const content = util.truncateUtf8(entry.content, max_context_bytes / 2);
                     const sanitized = try sanitizeMemoryText(allocator, content);
                     defer allocator.free(sanitized);
                     try w.print("- {s}: {s}\n", .{ entry.key, sanitized });
                     appended += 1;
-                    if (appended >= DEFAULT_RECALL_LIMIT or buf.items.len >= MAX_CONTEXT_BYTES) break;
+                    if (appended >= DEFAULT_RECALL_LIMIT or buf.items.len >= max_context_bytes) break;
                 }
             }
         }
-        if (appended >= DEFAULT_RECALL_LIMIT or buf.items.len >= MAX_CONTEXT_BYTES) break;
+        if (appended >= DEFAULT_RECALL_LIMIT or buf.items.len >= max_context_bytes) break;
     }
 
-    if (appended < DEFAULT_RECALL_LIMIT and buf.items.len < MAX_CONTEXT_BYTES and session_id != null) {
+    if (appended < DEFAULT_RECALL_LIMIT and buf.items.len < max_context_bytes and session_id != null) {
         const global_entries = rt.memory.recall(allocator, user_message, GLOBAL_RECALL_CANDIDATE_LIMIT, null) catch null;
         defer if (global_entries) |entries| memory_mod.freeEntries(allocator, entries);
 
@@ -244,12 +264,12 @@ pub fn loadContextWithRuntime(
                     try w.writeAll("[Memory context]\n");
                     wrote_header = true;
                 }
-                const content = util.truncateUtf8(entry.content, MAX_CONTEXT_BYTES / 2);
+                const content = util.truncateUtf8(entry.content, max_context_bytes / 2);
                 const sanitized = try sanitizeMemoryText(allocator, content);
                 defer allocator.free(sanitized);
                 try w.print("- {s}: {s}\n", .{ entry.key, sanitized });
                 appended += 1;
-                if (appended >= DEFAULT_RECALL_LIMIT or buf.items.len >= MAX_CONTEXT_BYTES) break;
+                if (appended >= DEFAULT_RECALL_LIMIT or buf.items.len >= max_context_bytes) break;
             }
         }
     }
@@ -291,6 +311,31 @@ pub fn enrichMessageWithRuntime(
         try loadContextWithRuntime(allocator, rt, user_message, session_id)
     else
         try loadContext(allocator, mem, user_message, session_id);
+
+    if (context.len == 0) {
+        allocator.free(context);
+        return try allocator.dupe(u8, user_message);
+    }
+
+    defer allocator.free(context);
+    return try std.fmt.allocPrint(allocator, "{s}{s}", .{ context, user_message });
+}
+
+/// Enrich a user message with a bounded memory recall prefix.
+/// `max_chars == 0` disables injection (returns an owned copy of the message).
+pub fn enrichMessageWithRuntimeBounded(
+    allocator: std.mem.Allocator,
+    mem: Memory,
+    mem_rt: ?*MemoryRuntime,
+    user_message: []const u8,
+    session_id: ?[]const u8,
+    max_chars: usize,
+) ![]const u8 {
+    if (max_chars == 0) return try allocator.dupe(u8, user_message);
+    const context = if (mem_rt) |rt|
+        try loadContextWithRuntimeBudgeted(allocator, rt, user_message, session_id, max_chars)
+    else
+        try loadContextBudgeted(allocator, mem, user_message, session_id, max_chars);
 
     if (context.len == 0) {
         allocator.free(context);
@@ -706,4 +751,33 @@ test "loadContextWithRuntime prefers scoped facts when engine candidates fill wi
     const fact_pos = std.mem.indexOf(u8, context, "scoped_fact") orelse return error.TestUnexpectedResult;
     const archive_pos = std.mem.indexOf(u8, context, "archive:conversation:") orelse return error.TestUnexpectedResult;
     try std.testing.expect(fact_pos < archive_pos);
+}
+
+test "memory: recall injection can be disabled" {
+    const allocator = std.testing.allocator;
+    var sqlite_mem = try memory_mod.SqliteMemory.init(allocator, ":memory:");
+    defer sqlite_mem.deinit();
+    const mem = sqlite_mem.memory();
+    try mem.store("recall_fact", "the user prefers dark mode", .core, "sess-recall");
+
+    const disabled = try enrichMessageWithRuntimeBounded(allocator, mem, null, "dark mode", "sess-recall", 0);
+    defer allocator.free(disabled);
+    try std.testing.expectEqualStrings("dark mode", disabled);
+
+    const enabled = try enrichMessageWithRuntimeBounded(allocator, mem, null, "dark mode", "sess-recall", 2_000);
+    defer allocator.free(enabled);
+    try std.testing.expect(std.mem.indexOf(u8, enabled, "[Memory context]") != null);
+}
+
+test "memory: recall injection respects character budget" {
+    const allocator = std.testing.allocator;
+    var sqlite_mem = try memory_mod.SqliteMemory.init(allocator, ":memory:");
+    defer sqlite_mem.deinit();
+    const mem = sqlite_mem.memory();
+    try mem.store("budget_fact", "budgeted memory content about budget fact", .core, null);
+
+    const out = try enrichMessageWithRuntimeBounded(allocator, mem, null, "budget fact", null, 64);
+    defer allocator.free(out);
+    try std.testing.expect(std.mem.indexOf(u8, out, "[Memory context]") != null);
+    try std.testing.expect(out.len < 200);
 }

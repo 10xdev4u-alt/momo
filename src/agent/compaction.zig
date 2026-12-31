@@ -62,6 +62,129 @@ pub const CompactionConfig = struct {
     bootstrap_provider: ?BootstrapProvider = null,
 };
 
+/// Phase 3 compaction policy defaults (modelled on Pi).
+pub const DEFAULT_RESERVE_TOKENS: u64 = 16_384;
+pub const DEFAULT_KEEP_RECENT_TOKENS: u64 = 20_000;
+pub const DEFAULT_STRUCTURED_SUMMARY_CHARS: u32 = 8_000;
+
+/// Reserve tokens scaled so it never exceeds ~20% of a small context window.
+pub fn effectiveReserve(window_tokens: u64, reserve_tokens: u64) u64 {
+    if (window_tokens == 0) return reserve_tokens;
+    return @min(reserve_tokens, window_tokens / 5);
+}
+
+/// Structured summary prompt (Pi's six required headings).
+pub const SUMMARY_SYSTEM_PROMPT =
+    "You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, and produce a structured summary following the exact format specified.\n\n" ++
+    "Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary.";
+
+pub const SUMMARY_PROMPT =
+    \\The messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work.
+    \\
+    \\Use this EXACT format:
+    \\
+    \\## Goal
+    \\[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]
+    \\
+    \\## Constraints & Preferences
+    \\- [Any constraints, preferences, or requirements mentioned by user]
+    \\- [Or "(none)" if none were mentioned]
+    \\
+    \\## Progress
+    \\### Done
+    \\- [x] [Completed tasks/changes]
+    \\
+    \\### In Progress
+    \\- [ ] [Current work]
+    \\
+    \\### Blocked
+    \\- [Issues preventing progress, if any]
+    \\
+    \\## Key Decisions
+    \\- **[Decision]**: [Brief rationale]
+    \\
+    \\## Next Steps
+    \\1. [Ordered list of what should happen next]
+    \\
+    \\## Critical Context
+    \\- [Any data, examples, or references needed to continue]
+    \\- [Or "(none)" if not applicable]
+    \\
+    \\Keep each section concise. Preserve exact file paths, function names, and error messages.
+;
+
+pub const SUMMARY_PREFIX = "The conversation history before this point was compacted into the following summary:\n\n";
+
+/// Format a structured summary into the prompt message injected after compaction.
+pub fn formatSummaryMessage(allocator: std.mem.Allocator, summary: []const u8) ![]u8 {
+    return std.fmt.allocPrint(allocator, "{s}<summary>\n{s}\n</summary>", .{ SUMMARY_PREFIX, summary });
+}
+
+pub const CompactionOutcome = struct {
+    compacted: bool = false,
+    /// Index (in the pre-compaction history) of the first kept message.
+    cut_index: usize = 0,
+    /// Owned raw summary string (caller frees with allocator).
+    summary: ?[]u8 = null,
+};
+
+/// Estimate tokens for one owned message (char/4 heuristic).
+pub fn messageTokenEstimate(msg: *const OwnedMessage) u64 {
+    var total_chars: u64 = msg.content.len;
+    if (msg.tool_call_id) |id| total_chars += id.len;
+    if (msg.name) |name| total_chars += name.len;
+    for (msg.tool_calls) |tc| {
+        total_chars += tc.id.len + tc.name.len + tc.arguments.len;
+    }
+    return (total_chars + 3) / 4;
+}
+
+/// Context estimate anchored on the newest measured assistant usage, plus a
+/// char/4 estimate for later messages and a planned system prompt delta.
+pub fn estimateContextTokens(history: []const OwnedMessage, planned_system_delta_tokens: u64) u64 {
+    var anchor_idx: ?usize = null;
+    var i: usize = history.len;
+    while (i > 0) {
+        i -= 1;
+        if (history[i].role == .assistant and history[i].usage_prompt_tokens > 0) {
+            anchor_idx = i;
+            break;
+        }
+    }
+    if (anchor_idx) |idx| {
+        var total: u64 = history[idx].usage_prompt_tokens;
+        for (history[idx + 1 ..]) |*msg| {
+            total +|= messageTokenEstimate(msg);
+        }
+        return total +| planned_system_delta_tokens;
+    }
+    return tokenEstimate(history) +| planned_system_delta_tokens;
+}
+
+/// Pick the index where the kept tail starts so that the tail covers at least
+/// `keep_recent_tokens`. Never splits an assistant tool call from its results:
+/// the cut is moved back until the first kept message is not a tool result.
+pub fn selectCut(history: []const OwnedMessage, start: usize, keep_recent_tokens: u64) usize {
+    if (history.len <= start) return start;
+    var cut: usize = history.len;
+    var accumulated: u64 = 0;
+    while (cut > start) {
+        cut -= 1;
+        accumulated +|= messageTokenEstimate(&history[cut]);
+        if (accumulated >= keep_recent_tokens) break;
+    }
+    // A kept tail must never begin with a tool result: pull the call in.
+    while (cut > start and history[cut].role == .tool) cut -= 1;
+    // Never begin the tail on a system message.
+    while (cut < history.len and history[cut].role == .system) cut += 1;
+    if (cut >= history.len) {
+        // Keep at least the last group.
+        cut = history.len - 1;
+        while (cut > start and history[cut].role == .tool) cut -= 1;
+    }
+    return cut;
+}
+
 // ═══════════════════════════════════════════════════════════════════════════
 // Public functions
 // ═══════════════════════════════════════════════════════════════════════════
@@ -80,11 +203,8 @@ pub fn tokenEstimate(history: []const OwnedMessage) u64 {
     return (total_chars + 3) / 4;
 }
 
-/// Auto-compact history when it exceeds max_history_messages or when
-/// estimated token usage exceeds 75% of the configured token limit.
-/// For large histories (>10 messages to summarize), uses multi-part strategy:
-/// splits into halves, summarizes each independently, then merges.
-/// Returns true if compaction was performed.
+/// Legacy count/token-threshold auto-compaction (kept for direct callers and
+/// tests). Uses the same structured summarizer and safe cut as the agent loop.
 pub fn autoCompactHistory(
     allocator: std.mem.Allocator,
     history: *std.ArrayListUnmanaged(OwnedMessage),
@@ -114,67 +234,93 @@ pub fn autoCompactHistory(
     compact_count = compact_end - start;
     if (compact_count == 0) return false;
 
-    // Multi-part strategy: if >10 messages to summarize, split into halves
-    const summary = if (compact_count > 10) blk: {
-        const mid = start + compact_count / 2;
+    const outcome = try compactAtCut(allocator, history, provider, model_name, config, redactor, start, compact_end, null, true);
+    if (outcome.summary) |s| allocator.free(s);
+    return outcome.compacted;
+}
 
-        // Summarize first half
-        const summary_a = try summarizeSlice(allocator, provider, model_name, history.items, start, mid, config, redactor);
-        defer allocator.free(summary_a);
+/// Phase 3 compaction: summarize everything before a safe cut derived from
+/// `keep_recent_tokens`, keeping the recent tail intact.
+pub fn compactHistory(
+    allocator: std.mem.Allocator,
+    history: *std.ArrayListUnmanaged(OwnedMessage),
+    provider: Provider,
+    model_name: []const u8,
+    config: CompactionConfig,
+    redactor: ?*redaction.Redactor,
+    keep_recent_tokens: u64,
+    summary_model: ?[]const u8,
+) !CompactionOutcome {
+    const has_system = history.items.len > 0 and history.items[0].role == .system;
+    const start: usize = if (has_system) 1 else 0;
+    if (history.items.len <= start + 1) return .{};
 
-        // Summarize second half
-        const summary_b = try summarizeSlice(allocator, provider, model_name, history.items, mid, compact_end, config, redactor);
-        defer allocator.free(summary_b);
+    var cut = selectCut(history.items, start, keep_recent_tokens);
+    if (cut <= start) {
+        // The whole history fits the keep budget, but we still need room:
+        // compact roughly the older half and keep the recent half.
+        const total_tokens = tokenEstimate(history.items[start..]);
+        cut = selectCut(history.items, start, @max(@as(u64, 1), total_tokens / 2));
+        while (cut > start and history.items[cut].role == .tool) cut -= 1;
+    }
+    if (cut <= start) {
+        cut = start + 1;
+        while (cut < history.items.len and history.items[cut].role == .tool) cut += 1;
+    }
+    if (cut <= start or cut >= history.items.len) return .{};
 
-        // Merge the two summaries
-        const merged = try std.fmt.allocPrint(
-            allocator,
-            "Earlier context:\n{s}\n\nMore recent context:\n{s}",
-            .{ summary_a, summary_b },
-        );
+    return try compactAtCut(allocator, history, provider, model_name, config, redactor, start, cut, summary_model, false);
+}
 
-        // Truncate if too long
-        if (merged.len > config.max_summary_chars) {
-            const truncated = try allocator.dupe(u8, util.truncateUtf8(merged, config.max_summary_chars));
-            allocator.free(merged);
-            break :blk truncated;
-        }
+fn compactAtCut(
+    allocator: std.mem.Allocator,
+    history: *std.ArrayListUnmanaged(OwnedMessage),
+    provider: Provider,
+    model_name: []const u8,
+    config: CompactionConfig,
+    redactor: ?*redaction.Redactor,
+    start: usize,
+    cut: usize,
+    summary_model: ?[]const u8,
+    legacy_format: bool,
+) !CompactionOutcome {
+    if (cut <= start or cut > history.items.len) return .{};
 
-        break :blk merged;
-    } else try summarizeSlice(allocator, provider, model_name, history.items, start, compact_end, config, redactor);
-    defer allocator.free(summary);
+    const transcript = try buildCompactionTranscript(allocator, history.items, start, cut, config.max_source_chars, redactor);
+    defer allocator.free(transcript);
 
-    const workspace_context = try readWorkspaceContextForSummary(allocator, config.workspace_dir, config.bootstrap_provider);
-    defer allocator.free(workspace_context);
+    const summary_raw = (try summarizeStructured(allocator, provider, summary_model orelse model_name, transcript, config, redactor)) orelse
+        try fallbackTailSummary(allocator, transcript, config.max_summary_chars);
+    defer allocator.free(summary_raw);
 
-    const summary_with_context = if (workspace_context.len > 0)
-        try std.fmt.allocPrint(allocator, "{s}{s}", .{ summary, workspace_context })
+    const summary_for_storage = try allocator.dupe(u8, summary_raw);
+    errdefer allocator.free(summary_for_storage);
+
+    const summary_content = if (legacy_format)
+        try std.fmt.allocPrint(allocator, "[Compaction summary]\n{s}", .{summary_for_storage})
     else
-        try allocator.dupe(u8, summary);
-    defer allocator.free(summary_with_context);
-
-    // Create the compaction summary message
-    const summary_content = try std.fmt.allocPrint(allocator, "[Compaction summary]\n{s}", .{summary_with_context});
+        try formatSummaryMessage(allocator, summary_for_storage);
+    errdefer allocator.free(summary_content);
 
     // Free old messages being compacted
-    for (history.items[start..compact_end]) |*msg| {
+    for (history.items[start..cut]) |*msg| {
         msg.deinit(allocator);
     }
 
-    // Replace compacted messages with summary
+    // Replace compacted messages with the summary message.
     history.items[start] = .{
-        .role = .assistant,
+        .role = if (legacy_format) .assistant else .user,
         .content = summary_content,
     };
 
-    // Shift remaining messages
-    if (compact_end > start + 1) {
-        const src = history.items[compact_end..];
+    // Shift remaining messages down.
+    if (cut > start + 1) {
+        const src = history.items[cut..];
         std.mem.copyForwards(OwnedMessage, history.items[start + 1 ..], src);
-        history.items.len -= (compact_end - start - 1);
+        history.items.len -= (cut - start - 1);
     }
 
-    return true;
+    return .{ .compacted = true, .cut_index = cut, .summary = summary_for_storage };
 }
 
 fn adjustKeepStartForToolResultPair(
@@ -266,7 +412,30 @@ pub fn trimHistory(
 // Internal helpers
 // ═══════════════════════════════════════════════════════════════════════════
 
-/// Build a compaction transcript from a slice of history messages.
+/// Maximum characters kept per message line in a compaction transcript.
+const TRANSCRIPT_MESSAGE_MAX_CHARS: usize = 2_000;
+
+fn appendRedactedLine(
+    allocator: std.mem.Allocator,
+    buf: *std.ArrayList(u8),
+    label: []const u8,
+    content: []const u8,
+    redactor: ?*redaction.Redactor,
+) !void {
+    const redacted_content = if (redactor) |r| try r.redact(allocator, content) else null;
+    defer if (redacted_content) |owned| allocator.free(owned);
+    const source = redacted_content orelse content;
+    const truncated = if (source.len > TRANSCRIPT_MESSAGE_MAX_CHARS)
+        util.truncateUtf8(source, TRANSCRIPT_MESSAGE_MAX_CHARS)
+    else
+        source;
+    try buf.appendSlice(allocator, label);
+    try buf.appendSlice(allocator, truncated);
+    try buf.append(allocator, '\n');
+}
+
+/// Build a Pi-style compaction transcript: omits system/thinking, includes
+/// assistant tool calls as `name(k=v)` and truncates each entry at 2000 chars.
 fn buildCompactionTranscript(
     allocator: std.mem.Allocator,
     history_items: []const OwnedMessage,
@@ -279,39 +448,166 @@ fn buildCompactionTranscript(
     errdefer buf.deinit(allocator);
 
     for (history_items[start..end]) |*msg| {
-        const redacted_content = if (redactor) |r|
-            try r.redact(allocator, msg.content)
-        else
-            null;
-        defer if (redacted_content) |content| allocator.free(content);
-
-        const role_str: []const u8 = switch (msg.role) {
-            .system => "SYSTEM",
-            .user => "USER",
-            .assistant => "ASSISTANT",
-            .tool => "TOOL",
-        };
-        try buf.appendSlice(allocator, role_str);
-        try buf.appendSlice(allocator, ": ");
-        // Redact before truncation so boundary cuts cannot leave partial PII.
-        const source_content = redacted_content orelse msg.content;
-        const content = if (source_content.len > 500) util.truncateUtf8(source_content, 500) else source_content;
-        try buf.appendSlice(allocator, content);
-        try buf.append(allocator, '\n');
-
-        // Safety cap
-        if (buf.items.len > max_source_chars) break;
+        switch (msg.role) {
+            .system => continue,
+            .user => try appendRedactedLine(allocator, &buf, "[User]: ", msg.content, redactor),
+            .assistant => {
+                if (msg.content.len > 0) {
+                    try appendRedactedLine(allocator, &buf, "[Assistant]: ", msg.content, redactor);
+                }
+                if (msg.tool_calls.len > 0) {
+                    var line: std.ArrayList(u8) = .empty;
+                    defer line.deinit(allocator);
+                    try line.appendSlice(allocator, "[Assistant tool calls]: ");
+                    for (msg.tool_calls, 0..) |tc, i| {
+                        if (i > 0) try line.appendSlice(allocator, ", ");
+                        const args_redacted = if (redactor) |r| try r.redact(allocator, tc.arguments) else null;
+                        defer if (args_redacted) |a| allocator.free(a);
+                        try line.appendSlice(allocator, tc.name);
+                        try line.append(allocator, '(');
+                        try formatToolArguments(allocator, &line, args_redacted orelse tc.arguments);
+                        try line.append(allocator, ')');
+                    }
+                    try line.append(allocator, '\n');
+                    try buf.appendSlice(allocator, line.items);
+                }
+            },
+            .tool => try appendRedactedLine(allocator, &buf, "[Tool result]: ", msg.content, redactor),
+        }
     }
 
     if (buf.items.len > max_source_chars) {
-        buf.items.len = util.truncateUtf8(buf.items, max_source_chars).len;
+        // Preserve the most recent part of the transcript (tail), on a UTF-8 boundary.
+        const keep = util.truncateUtf8(buf.items, max_source_chars).len;
+        var drop_start = buf.items.len - keep;
+        while (drop_start < buf.items.len and (buf.items[drop_start] & 0xC0) == 0x80) drop_start += 1;
+        const remaining = buf.items.len - drop_start;
+        std.mem.copyForwards(u8, buf.items[0..remaining], buf.items[drop_start..]);
+        buf.items.len = remaining;
     }
 
     return buf.toOwnedSlice(allocator);
 }
 
+/// Render a tool-call arguments JSON object as `k=v, k2=v2`.
+fn formatToolArguments(allocator: std.mem.Allocator, out: *std.ArrayList(u8), arguments: []const u8) !void {
+    var parsed = std.json.parseFromSlice(std.json.Value, allocator, arguments, .{}) catch {
+        try out.appendSlice(allocator, arguments);
+        return;
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) {
+        try out.appendSlice(allocator, arguments);
+        return;
+    }
+    var it = parsed.value.object.iterator();
+    var first = true;
+    while (it.next()) |entry| {
+        if (!first) try out.appendSlice(allocator, ", ");
+        first = false;
+        try out.appendSlice(allocator, entry.key_ptr.*);
+        try out.append(allocator, '=');
+        switch (entry.value_ptr.*) {
+            .string => |s| try out.appendSlice(allocator, s),
+            .integer => |n| {
+                var num_buf: [32]u8 = undefined;
+                try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{n}) catch "");
+            },
+            .float => |f| {
+                var num_buf: [64]u8 = undefined;
+                try out.appendSlice(allocator, std.fmt.bufPrint(&num_buf, "{d}", .{f}) catch "");
+            },
+            .bool => |b| try out.appendSlice(allocator, if (b) "true" else "false"),
+            .null => try out.appendSlice(allocator, "null"),
+            else => try out.appendSlice(allocator, "<json>"),
+        }
+    }
+}
+
+/// Deterministic fallback when the summarizer fails: preserves the required
+/// headings and the most recent tail of the transcript.
+fn fallbackTailSummary(allocator: std.mem.Allocator, transcript: []const u8, max_summary_chars: u32) ![]u8 {
+    const header =
+        "## Goal\n[Summarizer unavailable - deterministic fallback]\n\n" ++
+        "## Constraints & Preferences\n- (none)\n\n" ++
+        "## Progress\n- Raw transcript tail preserved below.\n\n" ++
+        "## Key Decisions\n- (none)\n\n" ++
+        "## Next Steps\n- (none)\n\n" ++
+        "## Critical Context\n";
+    const budget = if (max_summary_chars > header.len) max_summary_chars - @as(u32, @intCast(header.len)) else 0;
+    const tail_slice = if (transcript.len > budget) transcript[transcript.len - budget ..] else transcript;
+    var tail_start: usize = 0;
+    if (transcript.len > budget) {
+        while (tail_start < tail_slice.len and (tail_slice[tail_start] & 0xC0) == 0x80) tail_start += 1;
+    }
+    return std.fmt.allocPrint(allocator, "{s}{s}", .{ header, tail_slice[tail_start..] });
+}
+
+/// Structured summarizer with one retry; returns null when both attempts fail.
+fn summarizeStructured(
+    allocator: std.mem.Allocator,
+    provider: Provider,
+    model_name: []const u8,
+    transcript: []const u8,
+    config: CompactionConfig,
+    redactor: ?*redaction.Redactor,
+) !?[]u8 {
+    const summarizer_user = try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ SUMMARY_PROMPT, transcript });
+    defer allocator.free(summarizer_user);
+
+    var attempt: usize = 0;
+    while (attempt < 2) : (attempt += 1) {
+        var summary_messages: [2]ChatMessage = .{
+            .{ .role = .system, .content = SUMMARY_SYSTEM_PROMPT },
+            .{ .role = .user, .content = summarizer_user },
+        };
+
+        var summary_arena = std.heap.ArenaAllocator.init(allocator);
+        defer summary_arena.deinit();
+        const messages_slice: []ChatMessage = if (redactor) |r|
+            try Agent.redactMessagesForProvider(summary_arena.allocator(), summary_messages[0..2], r)
+        else
+            summary_messages[0..2];
+
+        const summary_resp = provider.chat(
+            allocator,
+            .{
+                .messages = messages_slice,
+                .model = model_name,
+                .temperature = 0.2,
+                .tools = null,
+            },
+            model_name,
+            0.2,
+        ) catch continue;
+
+        defer {
+            if (summary_resp.content) |c| {
+                if (c.len > 0) allocator.free(c);
+            }
+            for (summary_resp.tool_calls) |tc| {
+                if (tc.id.len > 0) allocator.free(tc.id);
+                if (tc.name.len > 0) allocator.free(tc.name);
+                if (tc.arguments.len > 0) allocator.free(tc.arguments);
+            }
+            if (summary_resp.tool_calls.len > 0) allocator.free(summary_resp.tool_calls);
+            if (summary_resp.provider.len > 0) allocator.free(summary_resp.provider);
+            if (summary_resp.model.len > 0) allocator.free(summary_resp.model);
+            if (summary_resp.reasoning_content) |rc| {
+                if (rc.len > 0) allocator.free(rc);
+            }
+        }
+
+        const raw_summary = std.mem.trim(u8, summary_resp.contentOrEmpty(), " \t\r\n");
+        if (raw_summary.len == 0) continue;
+        const max_len = @min(raw_summary.len, config.max_summary_chars);
+        return try allocator.dupe(u8, util.truncateUtf8(raw_summary, max_len));
+    }
+    return null;
+}
+
 /// Summarize a slice of history messages via the LLM provider.
-/// Returns an owned summary string. Falls back to transcript truncation on error.
+/// Returns an owned summary string. Falls back to tail-preserving truncation on error.
 fn summarizeSlice(
     allocator: std.mem.Allocator,
     provider: Provider,
@@ -325,62 +621,10 @@ fn summarizeSlice(
     const transcript = try buildCompactionTranscript(allocator, history_items, start, end, config.max_source_chars, redactor);
     defer allocator.free(transcript);
 
-    const summarizer_system = "You are a conversation compaction engine. Summarize older chat history into concise context for future turns. Preserve: user preferences, commitments, decisions, unresolved tasks, key facts. Omit: filler, repeated chit-chat, verbose tool logs. Output plain text bullet points only.";
-    const summarizer_user = try std.fmt.allocPrint(allocator, "Summarize the following conversation history for context preservation. Keep it short (max 12 bullet points).\n\n{s}", .{transcript});
-    defer allocator.free(summarizer_user);
-
-    var summary_messages: [2]ChatMessage = .{
-        .{ .role = .system, .content = summarizer_system },
-        .{ .role = .user, .content = summarizer_user },
-    };
-
-    // Redact PII from compaction summary before sending. The user message here
-    // embeds the full transcript, so this path is the most likely to leak raw
-    // PII into the upstream LLM. Allocations live on `summary_arena` and are
-    // freed at function exit.
-    var summary_arena = std.heap.ArenaAllocator.init(allocator);
-    defer summary_arena.deinit();
-    const messages_slice: []ChatMessage = if (redactor) |r|
-        try Agent.redactMessagesForProvider(summary_arena.allocator(), summary_messages[0..2], r)
-    else
-        summary_messages[0..2];
-
-    const summary_resp = provider.chat(
-        allocator,
-        .{
-            .messages = messages_slice,
-            .model = model_name,
-            .temperature = 0.2,
-            .tools = null,
-        },
-        model_name,
-        0.2,
-    ) catch {
-        // Fallback: use a local truncation of the already-redacted transcript.
-        const max_len = @min(transcript.len, config.max_summary_chars);
-        return try allocator.dupe(u8, util.truncateUtf8(transcript, max_len));
-    };
-    // Free response's heap-allocated fields after extracting what we need
-    defer {
-        if (summary_resp.content) |c| {
-            if (c.len > 0) allocator.free(c);
-        }
-        for (summary_resp.tool_calls) |tc| {
-            if (tc.id.len > 0) allocator.free(tc.id);
-            if (tc.name.len > 0) allocator.free(tc.name);
-            if (tc.arguments.len > 0) allocator.free(tc.arguments);
-        }
-        if (summary_resp.tool_calls.len > 0) allocator.free(summary_resp.tool_calls);
-        if (summary_resp.provider.len > 0) allocator.free(summary_resp.provider);
-        if (summary_resp.model.len > 0) allocator.free(summary_resp.model);
-        if (summary_resp.reasoning_content) |rc| {
-            if (rc.len > 0) allocator.free(rc);
-        }
+    if (try summarizeStructured(allocator, provider, model_name, transcript, config, redactor)) |summary| {
+        return summary;
     }
-
-    const raw_summary = summary_resp.contentOrEmpty();
-    const max_len = @min(raw_summary.len, config.max_summary_chars);
-    return try allocator.dupe(u8, util.truncateUtf8(raw_summary, max_len));
+    return try fallbackTailSummary(allocator, transcript, config.max_summary_chars);
 }
 
 const HeadingInfo = struct {
@@ -1091,11 +1335,11 @@ test "readWorkspaceContextForSummary blocks AGENTS symlink escape" {
 
 test "buildCompactionTranscript keeps UTF-8 valid when truncating long message content" {
     const allocator = std.testing.allocator;
-    const prefix = try allocator.alloc(u8, 499);
+    const prefix = try allocator.alloc(u8, 1999);
     defer allocator.free(prefix);
     @memset(prefix, 'a');
 
-    // Regression: the 500-byte message cap must not split the emoji below.
+    // Regression: the 2000-byte per-message cap must not split the emoji below.
     const content = try std.fmt.allocPrint(allocator, "{s}\xf0\x9f\x98\x80tail", .{prefix});
     defer allocator.free(content);
 
@@ -1103,7 +1347,7 @@ test "buildCompactionTranscript keeps UTF-8 valid when truncating long message c
         .{ .role = .user, .content = content },
     };
 
-    const transcript = try buildCompactionTranscript(allocator, &history, 0, history.len, 4_096, null);
+    const transcript = try buildCompactionTranscript(allocator, &history, 0, history.len, 8_192, null);
     defer allocator.free(transcript);
 
     try std.testing.expect(std.unicode.utf8ValidateSlice(transcript));
@@ -1253,4 +1497,147 @@ test "summarizeSlice fallback uses redacted transcript" {
 
     try std.testing.expect(std.mem.indexOf(u8, summary, "user@example.com") == null);
     try std.testing.expect(std.mem.indexOf(u8, summary, "[EMAIL_1]") != null);
+}
+
+test "compaction: selectCut never splits tool call and result" {
+    const allocator = std.testing.allocator;
+    var history: std.ArrayListUnmanaged(OwnedMessage) = .empty;
+    defer {
+        for (history.items) |*m| m.deinit(allocator);
+        history.deinit(allocator);
+    }
+    try history.append(allocator, .{ .role = .system, .content = try allocator.dupe(u8, "sys") });
+    try history.append(allocator, .{ .role = .user, .content = try allocator.dupe(u8, "old question") });
+    try history.append(allocator, .{ .role = .assistant, .content = try allocator.dupe(u8, "old answer") });
+    // Assistant tool call followed by a large tool result that exceeds the keep budget.
+    const calls = [_]providers.ToolCall{.{
+        .id = try allocator.dupe(u8, "call_1"),
+        .name = try allocator.dupe(u8, "shell"),
+        .arguments = try allocator.dupe(u8, "{\"cmd\":\"ls\"}"),
+    }};
+    try history.append(allocator, .{
+        .role = .assistant,
+        .content = try allocator.dupe(u8, ""),
+        .tool_calls = try allocator.dupe(providers.ToolCall, &calls),
+    });
+    const big = try allocator.alloc(u8, 800);
+    @memset(big, 'x');
+    try history.append(allocator, .{ .role = .tool, .content = big, .tool_call_id = try allocator.dupe(u8, "call_1"), .name = try allocator.dupe(u8, "shell") });
+
+    const cut = selectCut(history.items, 1, 50);
+    try std.testing.expect(cut < history.items.len);
+    try std.testing.expect(history.items[cut].role != .tool);
+    // The kept tail must include both the assistant tool call and its result.
+    var has_call = false;
+    var has_result = false;
+    for (history.items[cut..]) |msg| {
+        if (msg.role == .assistant and msg.tool_calls.len > 0) has_call = true;
+        if (msg.role == .tool) has_result = true;
+    }
+    try std.testing.expect(has_call and has_result);
+}
+
+test "compaction: summary prompt has required headings" {
+    const headings = [_][]const u8{
+        "## Goal",
+        "## Constraints & Preferences",
+        "## Progress",
+        "## Key Decisions",
+        "## Next Steps",
+        "## Critical Context",
+    };
+    for (headings) |heading| {
+        try std.testing.expect(std.mem.indexOf(u8, SUMMARY_PROMPT, heading) != null);
+    }
+}
+
+test "compaction: failed summarizer preserves recent tail" {
+    const FailingProvider = struct {
+        fn chatWithSystem(_: *anyopaque, allocator: std.mem.Allocator, _: ?[]const u8, _: []const u8, _: []const u8, _: f64) anyerror![]const u8 {
+            return allocator.dupe(u8, "");
+        }
+        fn chat(_: *anyopaque, _: std.mem.Allocator, _: providers.ChatRequest, _: []const u8, _: f64) anyerror!providers.ChatResponse {
+            return error.SummaryUnavailable;
+        }
+        fn supportsNativeTools(_: *anyopaque) bool {
+            return false;
+        }
+        fn getName(_: *anyopaque) []const u8 {
+            return "failing-summary";
+        }
+        fn deinit(_: *anyopaque) void {}
+    };
+    const vtable = Provider.VTable{
+        .chatWithSystem = FailingProvider.chatWithSystem,
+        .chat = FailingProvider.chat,
+        .supportsNativeTools = FailingProvider.supportsNativeTools,
+        .getName = FailingProvider.getName,
+        .deinit = FailingProvider.deinit,
+    };
+    const allocator = std.testing.allocator;
+    var state: u8 = 0;
+    const provider = Provider{ .ptr = @ptrCast(&state), .vtable = &vtable };
+
+    var history: std.ArrayListUnmanaged(OwnedMessage) = .empty;
+    defer {
+        for (history.items) |*m| m.deinit(allocator);
+        history.deinit(allocator);
+    }
+    try history.append(allocator, .{ .role = .system, .content = try allocator.dupe(u8, "sys") });
+    try history.append(allocator, .{ .role = .user, .content = try allocator.dupe(u8, "early-question-marker") });
+    try history.append(allocator, .{ .role = .assistant, .content = try allocator.dupe(u8, "answer-one") });
+    try history.append(allocator, .{ .role = .user, .content = try allocator.dupe(u8, "recent-tail-marker /tmp/keep.txt") });
+    try history.append(allocator, .{ .role = .assistant, .content = try allocator.dupe(u8, "latest reply") });
+
+    const outcome = try compactHistory(allocator, &history, provider, "test-model", .{
+        .max_summary_chars = 2_000,
+        .max_source_chars = 4_000,
+    }, null, 20, null);
+    defer if (outcome.summary) |s| allocator.free(s);
+    try std.testing.expect(outcome.compacted);
+    try std.testing.expect(outcome.summary != null);
+    // Fallback keeps all six headings and the tail of the dropped transcript.
+    try std.testing.expect(std.mem.indexOf(u8, outcome.summary.?, "## Critical Context") != null);
+    try std.testing.expect(std.mem.indexOf(u8, outcome.summary.?, "early-question-marker") != null);
+    // Recent kept tail is intact after the summary.
+    var kept_latest = false;
+    var kept_recent = false;
+    for (history.items) |msg| {
+        if (msg.role == .assistant and std.mem.eql(u8, msg.content, "latest reply")) kept_latest = true;
+        if (msg.role == .user and std.mem.indexOf(u8, msg.content, "recent-tail-marker") != null) kept_recent = true;
+    }
+    try std.testing.expect(kept_latest);
+    try std.testing.expect(kept_recent);
+}
+
+test "estimate: uses newest assistant usage" {
+    const allocator = std.testing.allocator;
+    var history: std.ArrayListUnmanaged(OwnedMessage) = .empty;
+    defer {
+        for (history.items) |*m| m.deinit(allocator);
+        history.deinit(allocator);
+    }
+    try history.append(allocator, .{ .role = .user, .content = try allocator.dupe(u8, "hello") });
+    try history.append(allocator, .{
+        .role = .assistant,
+        .content = try allocator.dupe(u8, "hi"),
+        .usage_prompt_tokens = 5_000,
+    });
+    // 400 chars after the measured anchor ~= 100 tokens; 5000 + 100 = 5100.
+    const later = try allocator.alloc(u8, 400);
+    @memset(later, 'a');
+    try history.append(allocator, .{ .role = .user, .content = later });
+
+    const estimate = estimateContextTokens(history.items, 0);
+    try std.testing.expectEqual(@as(u64, 5_100), estimate);
+    // Planned system delta is added on top.
+    try std.testing.expectEqual(@as(u64, 5_200), estimateContextTokens(history.items, 100));
+    // Without any measured usage the heuristic covers the whole history.
+    const heuristic = estimateContextTokens(history.items[0..1], 0);
+    try std.testing.expectEqual(@as(u64, 2), heuristic);
+}
+
+test "compaction: effectiveReserve scales down for small windows" {
+    try std.testing.expectEqual(@as(u64, 16_384), effectiveReserve(128_000, DEFAULT_RESERVE_TOKENS));
+    try std.testing.expectEqual(@as(u64, 2_000), effectiveReserve(10_000, DEFAULT_RESERVE_TOKENS));
 }

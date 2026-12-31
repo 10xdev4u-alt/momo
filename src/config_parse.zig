@@ -1773,6 +1773,18 @@ pub fn parseJson(self: *Config, content: []const u8) !void {
             if (ag.object.get("compaction_max_source_chars")) |v| {
                 if (v == .integer) self.agent.compaction_max_source_chars = @intCast(v.integer);
             }
+            if (ag.object.get("compaction_reserve_tokens")) |v| {
+                if (v == .integer and v.integer >= 0) self.agent.compaction_reserve_tokens = @intCast(v.integer);
+            }
+            if (ag.object.get("compaction_keep_recent_tokens")) |v| {
+                if (v == .integer and v.integer >= 0) self.agent.compaction_keep_recent_tokens = @intCast(v.integer);
+            }
+            if (ag.object.get("compaction_model")) |v| {
+                if (v == .string) self.agent.compaction_model = try self.allocator.dupe(u8, v.string);
+            }
+            if (ag.object.get("history_tools")) |v| {
+                if (v == .bool) self.agent.history_tools = v.bool;
+            }
             if (ag.object.get("token_limit")) |v| {
                 if (v == .integer and v.integer >= 0) {
                     self.agent.token_limit = @intCast(v.integer);
@@ -1920,6 +1932,12 @@ pub fn parseJson(self: *Config, content: []const u8) !void {
             }
             if (mem.object.get("auto_save")) |v| {
                 if (v == .bool) self.memory.auto_save = v.bool;
+            }
+            if (mem.object.get("recall_injection")) |v| {
+                if (v == .string) self.memory.recall_injection = try self.allocator.dupe(u8, v.string);
+            }
+            if (mem.object.get("recall_max_chars")) |v| {
+                if (v == .integer and v.integer >= 0) self.memory.recall_max_chars = @intCast(v.integer);
             }
             if (mem.object.get("citations")) |v| {
                 if (v == .string) self.memory.citations = try self.allocator.dupe(u8, v.string);

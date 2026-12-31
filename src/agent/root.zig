@@ -550,6 +550,21 @@ pub const Agent = struct {
     compaction_keep_recent: u32 = compaction.DEFAULT_COMPACTION_KEEP_RECENT,
     compaction_max_summary_chars: u32 = compaction.DEFAULT_COMPACTION_MAX_SUMMARY_CHARS,
     compaction_max_source_chars: u32 = compaction.DEFAULT_COMPACTION_MAX_SOURCE_CHARS,
+    compaction_reserve_tokens: u64 = compaction.DEFAULT_RESERVE_TOKENS,
+    compaction_keep_recent_tokens: u64 = compaction.DEFAULT_KEEP_RECENT_TOKENS,
+    compaction_model: ?[]const u8 = null,
+    /// Memory recall injection mode: "auto" (prefix), "off", or "on_demand" (tools only).
+    memory_recall_injection: []const u8 = "auto",
+    memory_recall_max_chars: u32 = 2_000,
+    /// Whether history_search/history_read tools and the prompt `history` section are on.
+    history_tools_enabled: bool = true,
+    /// Context-fill telemetry for the latest request.
+    last_context_estimate: u64 = 0,
+    last_context_window: u64 = 0,
+    last_request_system_tokens: u64 = 0,
+    /// Entry id of the most recent tool_result commit, attached to the next
+    /// role=tool history message (owned).
+    pending_tool_entry_id: ?[]const u8 = null,
 
     /// Per-turn MCP tool filter groups (slice into config-owned memory; not freed by Agent).
     /// Empty = no filtering; all tool specs are sent as-is.
@@ -643,11 +658,17 @@ pub const Agent = struct {
         name: ?[]const u8 = null,
         tool_calls: []const providers.ToolCall = &.{},
         reasoning_blocks: []const providers.ReasoningBlock = &.{},
+        /// Measured prompt tokens reported by the provider for this assistant turn.
+        /// Used as the context-size anchor for compaction estimates.
+        usage_prompt_tokens: u32 = 0,
+        /// Durable transcript entry id for this message (owned, optional).
+        entry_id: ?[]const u8 = null,
 
         pub fn deinit(self: *const OwnedMessage, allocator: std.mem.Allocator) void {
             allocator.free(self.content);
             if (self.tool_call_id) |id| allocator.free(id);
             if (self.name) |n| allocator.free(n);
+            if (self.entry_id) |eid| allocator.free(eid);
             for (self.tool_calls) |tc| {
                 allocator.free(tc.id);
                 allocator.free(tc.name);
@@ -869,6 +890,12 @@ pub const Agent = struct {
             .compaction_keep_recent = cfg.agent.compaction_keep_recent,
             .compaction_max_summary_chars = cfg.agent.compaction_max_summary_chars,
             .compaction_max_source_chars = cfg.agent.compaction_max_source_chars,
+            .compaction_reserve_tokens = cfg.agent.compaction_reserve_tokens,
+            .compaction_keep_recent_tokens = cfg.agent.compaction_keep_recent_tokens,
+            .compaction_model = if (cfg.agent.compaction_model.len > 0) cfg.agent.compaction_model else null,
+            .memory_recall_injection = cfg.memory.recall_injection,
+            .memory_recall_max_chars = cfg.memory.recall_max_chars,
+            .history_tools_enabled = cfg.agent.history_tools,
             .default_queue_mode = cfg.agent.default_queue_mode,
             .queue_mode = cfg.agent.default_queue_mode,
             .tools_config = cfg.tools,
@@ -896,6 +923,7 @@ pub const Agent = struct {
         if (self.profile_system_prompt_owned and self.profile_system_prompt != null) self.allocator.free(self.profile_system_prompt.?);
         if (self.workspace_dir_owned) self.allocator.free(self.workspace_dir);
         if (self.system_prompt_model_name) |model| self.allocator.free(model);
+        if (self.pending_tool_entry_id) |pending_id| self.allocator.free(pending_id);
         if (self.provider_session_id_owned) {
             if (self.provider_session_id) |id| self.allocator.free(id);
         }
@@ -1087,12 +1115,18 @@ pub const Agent = struct {
         token_limit: u64,
         max_tokens: u32,
     ) u32 {
-        _ = self;
         if (token_limit == 0) return max_tokens;
 
         var prompt_estimate = estimatePromptTokens(messages);
         if (tool_specs_for_estimate) |tool_specs| {
             prompt_estimate +|= estimateToolSpecsTokens(tool_specs);
+        }
+        // Prefer the measured context estimate (newest assistant usage) when it
+        // is larger than the char/4 estimate over the message slice.
+        if (self.last_context_estimate > 0) {
+            var measured = self.last_context_estimate;
+            if (tool_specs_for_estimate) |tool_specs| measured +|= estimateToolSpecsTokens(tool_specs);
+            if (measured > prompt_estimate) prompt_estimate = measured;
         }
 
         if (prompt_estimate >= token_limit) return 1;
@@ -1148,6 +1182,70 @@ pub const Agent = struct {
             .workspace_dir = self.workspace_dir,
             .bootstrap_provider = self.bootstrap,
         }, self.redactor);
+    }
+
+    /// Context-fill estimate anchored on the newest measured assistant usage.
+    pub fn estimateContextTokens(self: *const Agent) u64 {
+        var system_delta: u64 = 0;
+        if (self.history.items.len > 0 and self.history.items[0].role == .system) {
+            const system_tokens = compaction.messageTokenEstimate(&self.history.items[0]);
+            system_delta = if (system_tokens > self.last_request_system_tokens) system_tokens - self.last_request_system_tokens else 0;
+        }
+        return compaction.estimateContextTokens(self.history.items, system_delta);
+    }
+
+    /// Pre-request threshold compaction: compact before the next provider call
+    /// when the measured context estimate crosses `window - reserve`.
+    pub fn prepareContextForRequest(self: *Agent, window: u64) !bool {
+        self.last_context_window = window;
+        const estimate = self.estimateContextTokens();
+        self.last_context_estimate = estimate;
+        if (window == 0) return false;
+        const reserve = compaction.effectiveReserve(window, self.compaction_reserve_tokens);
+        if (estimate + reserve <= window) return false;
+        if (!self.compact_context) return false;
+        return try self.compactHistory("threshold");
+    }
+
+    /// Threshold/overflow/manual compaction: structured summary + compaction
+    /// entry with a head marker pointing at the first kept message.
+    pub fn compactHistory(self: *Agent, reason: []const u8) !bool {
+        _ = reason;
+        const outcome = try compaction.compactHistory(self.allocator, &self.history, self.provider, self.model_name, .{
+            .keep_recent = self.compaction_keep_recent,
+            .max_summary_chars = self.compaction_max_summary_chars,
+            .max_source_chars = self.compaction_max_source_chars,
+            .token_limit = self.token_limit,
+            .max_history_messages = self.max_history_messages,
+            .workspace_dir = self.workspace_dir,
+            .bootstrap_provider = self.bootstrap,
+        }, self.redactor, self.compaction_keep_recent_tokens, self.compaction_model);
+        defer if (outcome.summary) |summary| self.allocator.free(summary);
+        if (!outcome.compacted) return false;
+
+        const has_system = self.history.items.len > 0 and self.history.items[0].role == .system;
+        const start: usize = if (has_system) 1 else 0;
+        const first_kept_idx = start + 1;
+        const head_id: []const u8 = if (first_kept_idx < self.history.items.len)
+            (self.history.items[first_kept_idx].entry_id orelse "self")
+        else
+            "self";
+
+        if (self.transcriptKey()) |tkey| {
+            if (self.session_store) |store| {
+                const summary_text = outcome.summary orelse "";
+                if (turn_persistence.encodeMarkerEntry(self.allocator, summary_text, head_id)) |json| {
+                    defer self.allocator.free(json);
+                    if (turn_persistence.commitEntry(self.allocator, store, tkey, "compaction", json)) |id| self.allocator.free(id);
+                } else |_| {}
+            }
+        }
+
+        self.resetSystemPromptState();
+        self.last_turn_compacted = true;
+        self.last_request_system_tokens = 0;
+        self.last_context_estimate = self.estimateContextTokens();
+        return true;
     }
 
     /// Force-compress history for context exhaustion recovery.
@@ -2314,6 +2412,7 @@ pub const Agent = struct {
                     .profile_name = self.profile_name,
                     .profile_system_prompt = self.profile_system_prompt,
                     .active_skill_section = active_skill_section,
+                    .history_tools_enabled = self.history_tools_enabled,
                 });
                 const prev_map: ?*const sections.SectionMap = if (self.shown_sections != null) &self.shown_sections.? else null;
                 var plan = try sections.planSystemEntry(self.allocator, prev_map, &map);
@@ -2356,6 +2455,7 @@ pub const Agent = struct {
                 .identity_config = if (cfg_for_prompt_ptr) |cfg| cfg.identity else null,
                 .observer = self.observer,
                 .native_tools_enabled = prompt_native_tools_enabled,
+                .history_tools_enabled = self.history_tools_enabled,
             });
 
             const final_system = blk: {
@@ -2451,8 +2551,10 @@ pub const Agent = struct {
 
         // Enrich message with memory context (always returns owned slice; ownership → history)
         // Uses retrieval pipeline (hybrid search, RRF, temporal decay, MMR) when MemoryRuntime is available.
+        const recall_enabled = std.ascii.eqlIgnoreCase(self.memory_recall_injection, "auto");
+        const recall_budget: usize = if (recall_enabled) self.memory_recall_max_chars else 0;
         const enriched_raw = if (self.mem) |mem|
-            try memory_loader.enrichMessageWithRuntime(self.allocator, mem, self.mem_rt, safe_user_message, self.memory_session_id)
+            try memory_loader.enrichMessageWithRuntimeBounded(self.allocator, mem, self.mem_rt, safe_user_message, self.memory_session_id, recall_budget)
         else
             try self.allocator.dupe(u8, safe_user_message);
         const enriched = try self.redactOwnedForHistory(enriched_raw);
@@ -2469,7 +2571,13 @@ pub const Agent = struct {
 
         // Commit-before-render: user entry + generation task row are durable
         // before the first provider request of this turn.
-        if (turn_persistence.commitUserEntry(self.allocator, self.session_store, self.transcriptKey(), safe_user_message)) |id| self.allocator.free(id);
+        if (turn_persistence.commitUserEntry(self.allocator, self.session_store, self.transcriptKey(), safe_user_message)) |id| {
+            if (self.history.items.len > 0 and self.history.items[self.history.items.len - 1].role == .user) {
+                self.history.items[self.history.items.len - 1].entry_id = id;
+            } else {
+                self.allocator.free(id);
+            }
+        }
         var gen_task_id: ?[]u8 = null;
         var gen_task_state: []const u8 = "failed";
         defer if (gen_task_id) |tid| {
@@ -2564,8 +2672,15 @@ pub const Agent = struct {
             const turn_tool_specs = try self.filterToolSpecsForTurn(arena, effective_user_message);
             const priority_tool = self.priorityToolForSpecsMessage(turn_tool_specs, effective_user_message);
 
+            // Pre-request threshold compaction: compact before the request is
+            // sent when the measured context estimate crosses window - reserve.
+            if (self.prepareContextForRequest(turn_token_limit) catch false) self.last_turn_compacted = true;
+
             // Build messages slice for provider (arena-owned; freed at end of iteration).
             const messages = try self.buildProviderMessagesForTurn(arena, turn_model_name, priority_tool);
+            if (self.history.items.len > 0 and self.history.items[0].role == .system) {
+                self.last_request_system_tokens = compaction.messageTokenEstimate(&self.history.items[0]);
+            }
             const request_max_tokens = self.effectiveMaxTokensForTurn(
                 messages,
                 if (native_tools_enabled) turn_tool_specs else null,
@@ -2677,11 +2792,14 @@ pub const Agent = struct {
                             continue;
                         }
 
-                        // Context exhaustion: force-compact and retry once.
+                        // Context exhaustion: compact (structured summary with a
+                        // tail-preserving fallback) and retry the request once.
                         if (!did_compact_recovery and providers.reliable.isContextExhausted(@errorName(err)) and
-                            self.history.items.len > compaction.CONTEXT_RECOVERY_MIN_HISTORY and
-                            self.forceCompressHistory())
+                            self.history.items.len > compaction.CONTEXT_RECOVERY_MIN_HISTORY)
                         {
+                            var compacted = self.compactHistory("overflow") catch false;
+                            if (!compacted) compacted = self.forceCompressHistory();
+                            if (!compacted) return err;
                             did_compact_recovery = true;
                             self.context_was_compacted = true;
                             active_messages = try self.buildProviderMessagesForTurn(arena, turn_model_name, priority_tool);
@@ -2826,7 +2944,6 @@ pub const Agent = struct {
                         iteration + 1 < self.max_tool_iterations)
                     {
                         try self.appendOwnedHistoryMessage(.{ .role = .user, .content = try self.allocator.dupe(u8, "SYSTEM: Your previous reply was empty. Respond with a direct user-visible answer or emit the necessary tool call(s). Do not return an empty response. - If the user asks for information from the internet, web, or external sources (for example: recipes, news, latest documentation), you SHOULD use the `web_search` tool immediately.\n- Do not merely state that you can find the information; execute the tool call in the same turn.\n- NEVER respond with just 'I will search' or 'Let me check' without actually calling the tool in the same response.\n- If the user's intent implies a need for fresh data or external verification, default to using `web_search`.\n\n") });
-                        self.trimHistory();
                         empty_response_retry_count += 1;
                         continue;
                     }
@@ -2846,7 +2963,6 @@ pub const Agent = struct {
                     try self.appendOwnedHistoryMessage(.{ .role = .user, .content = try self.allocator.dupe(u8, "SYSTEM: You just promised to take action now (for example: \"I'll try/check now\"). " ++
                         "Do it in this turn by issuing the appropriate tool call(s). " ++
                         "If no tool can perform it, respond with a clear limitation now and do not promise another future attempt.") });
-                    self.trimHistory();
                     self.freeResponseFields(&response);
                     forced_follow_through_count += 1;
                     continue;
@@ -2863,7 +2979,6 @@ pub const Agent = struct {
                         });
                         const safe_injected = try self.redactOwnedForHistory(injected);
                         try self.appendOwnedHistoryMessage(.{ .role = .user, .content = safe_injected });
-                        self.trimHistory();
                         self.freeResponseFields(&response);
                         injection_followups += 1;
                         continue;
@@ -2886,6 +3001,9 @@ pub const Agent = struct {
                     .content = try self.dupeForHistory(display_text),
                 });
 
+                if (self.history.items.len > 0) {
+                    self.history.items[self.history.items.len - 1].usage_prompt_tokens = response.usage.prompt_tokens;
+                }
                 const committed_final = self.history.items[self.history.items.len - 1];
                 if (turn_persistence.commitAssistantEntry(self.allocator, self.session_store, self.transcriptKey(), .{
                     .text = committed_final.content,
@@ -2896,7 +3014,15 @@ pub const Agent = struct {
                         .total_tokens = response.usage.total_tokens,
                     },
                     .stop_reason = "stop",
-                })) |entry_id| self.allocator.free(entry_id);
+                })) |entry_id| {
+                    if (self.history.items.len > 0) {
+                        const idx = self.history.items.len - 1;
+                        if (self.history.items[idx].entry_id) |old| self.allocator.free(old);
+                        self.history.items[idx].entry_id = entry_id;
+                    } else {
+                        self.allocator.free(entry_id);
+                    }
+                }
                 if (stream_partial_id) |pid| {
                     turn_persistence.deleteEntry(self.session_store, pid);
                     self.allocator.free(pid);
@@ -2904,9 +3030,8 @@ pub const Agent = struct {
                 }
                 gen_task_state = "done";
 
-                // Auto-compaction before hard trimming to preserve context.
-                self.last_turn_compacted = self.maybeAutoCompactHistory();
-                self.trimHistory();
+                // No destructive trim: compaction happens pre-request and via
+                // the head marker over the durable transcript.
 
                 // Auto-save assistant response
                 if (self.auto_save) {
@@ -2999,6 +3124,9 @@ pub const Agent = struct {
             try self.appendOwnedHistoryMessage(assistant_history_msg);
 
             {
+                if (self.history.items.len > 0) {
+                    self.history.items[self.history.items.len - 1].usage_prompt_tokens = response.usage.prompt_tokens;
+                }
                 const committed = self.history.items[self.history.items.len - 1];
                 if (turn_persistence.commitAssistantEntry(self.allocator, self.session_store, self.transcriptKey(), .{
                     .text = committed.content,
@@ -3011,7 +3139,15 @@ pub const Agent = struct {
                         .total_tokens = response.usage.total_tokens,
                     },
                     .stop_reason = "tool_calls",
-                })) |entry_id| self.allocator.free(entry_id);
+                })) |entry_id| {
+                    if (self.history.items.len > 0) {
+                        const idx = self.history.items.len - 1;
+                        if (self.history.items[idx].entry_id) |old| self.allocator.free(old);
+                        self.history.items[idx].entry_id = entry_id;
+                    } else {
+                        self.allocator.free(entry_id);
+                    }
+                }
                 if (stream_partial_id) |pid| {
                     turn_persistence.deleteEntry(self.session_store, pid);
                     self.allocator.free(pid);
@@ -3268,11 +3404,14 @@ pub const Agent = struct {
                         parsed_calls[idx].tool_call_id.?
                     else
                         "";
+                    const tool_entry_id = self.pending_tool_entry_id;
+                    self.pending_tool_entry_id = null;
                     try self.appendOwnedHistoryMessage(.{
                         .role = .tool,
                         .content = content_copy,
                         .tool_call_id = try self.allocator.dupe(u8, call_id),
                         .name = try self.allocator.dupe(u8, res.name),
+                        .entry_id = tool_entry_id,
                     });
                 }
             } else {
@@ -3291,9 +3430,11 @@ pub const Agent = struct {
                     .role = .user,
                     .content = try self.allocator.dupe(u8, with_reflection),
                 });
+                if (self.pending_tool_entry_id) |pending_id| {
+                    self.allocator.free(pending_id);
+                    self.pending_tool_entry_id = null;
+                }
             }
-
-            self.trimHistory();
 
             // Free provider response fields now that all borrows are consumed.
             self.freeResponseFields(&response);
@@ -3397,9 +3538,7 @@ pub const Agent = struct {
             .content = try self.dupeForHistory(summary_text),
         });
 
-        // Compact/trim history so the next turn doesn't start with bloated context
-        self.last_turn_compacted = self.maybeAutoCompactHistory();
-        self.trimHistory();
+        // Compaction is handled pre-request; no destructive trim here.
 
         const complete_event = ObserverEvent{ .turn_complete = {} };
         self.observer.recordEvent(&complete_event);
@@ -3623,7 +3762,10 @@ pub const Agent = struct {
         const raw = if (result.output.len > 0) result.output else "Interrupted by /stop";
         const scrubbed = providers.scrubToolOutputNoTruncate(arena, raw) catch raw;
         const redacted = if (self.redactor) |r| (r.redact(arena, scrubbed) catch scrubbed) else scrubbed;
-        if (turn_persistence.commitToolResultEntry(self.allocator, self.session_store, self.transcriptKey(), call_id, call.name, redacted, !result.success)) |entry_id| self.allocator.free(entry_id);
+        if (turn_persistence.commitToolResultEntry(self.allocator, self.session_store, self.transcriptKey(), call_id, call.name, redacted, !result.success)) |entry_id| {
+            if (self.pending_tool_entry_id) |old| self.allocator.free(old);
+            self.pending_tool_entry_id = entry_id;
+        }
     }
 
     /// Append one role=tool result per native call before an interrupt reply so
@@ -3762,6 +3904,8 @@ pub const Agent = struct {
                 defer @import("../http_util.zig").setThreadInterruptFlag(null);
                 const previous_memory_session_id = tools_mod.setThreadMemorySessionId(self.memory_session_id);
                 defer _ = tools_mod.setThreadMemorySessionId(previous_memory_session_id);
+                tools_mod.setThreadHistorySession(self.session_store, self.transcriptKey());
+                defer tools_mod.setThreadHistorySession(null, null);
                 const result = t.execute(tool_allocator, args) catch |err| {
                     if (verbose_mod.isVerbose()) {
                         log.info("tool result: name={s} error={s}", .{ call.name, @errorName(err) });
@@ -6497,7 +6641,8 @@ test "turn records llm request for immediate context-compaction retry" {
 
     try std.testing.expect(std.mem.indexOf(u8, response, "[Context compacted]") != null);
     try std.testing.expect(std.mem.indexOf(u8, response, "recovered") != null);
-    try std.testing.expectEqual(@as(u32, 2), provider_state.calls);
+    // request(fail) -> summarizer call -> retried request
+    try std.testing.expectEqual(@as(u32, 3), provider_state.calls);
     try std.testing.expectEqual(@as(usize, 2), observer.llm_request_count);
     try std.testing.expectEqual(@as(usize, 2), observer.llm_response_count);
     try std.testing.expectEqual(@as(usize, 1), observer.llm_failure_count);
@@ -13364,4 +13509,207 @@ test "loop: result budget spills and truncates" {
     defer allocator.free(spilled);
     try std.testing.expectEqual(@as(usize, 5000), spilled.len);
     try std.testing.expect(spilled[0] == 'x');
+}
+
+test "compaction: overflow compacts and retries once" {
+    const State = struct {
+        main_calls: u32 = 0,
+        summary_calls: u32 = 0,
+        first_failed: bool = false,
+    };
+    const OverflowProvider = struct {
+        fn chatWithSystem(_: *anyopaque, allocator: std.mem.Allocator, _: ?[]const u8, _: []const u8, _: []const u8, _: f64) anyerror![]const u8 {
+            return allocator.dupe(u8, "");
+        }
+        fn chat(ptr: *anyopaque, allocator: std.mem.Allocator, req: providers.ChatRequest, _: []const u8, _: f64) anyerror!providers.ChatResponse {
+            const state: *State = @ptrCast(@alignCast(ptr));
+            const is_summary = req.messages.len > 0 and req.messages[0].role == .system and
+                std.mem.indexOf(u8, req.messages[0].content, "context summarization assistant") != null;
+            if (is_summary) {
+                state.summary_calls += 1;
+                return .{
+                    .content = try allocator.dupe(u8, "## Goal\nkeep working\n\n## Constraints & Preferences\n(none)\n\n## Progress\n- [x] done\n\n## Key Decisions\n- (none)\n\n## Next Steps\n1. continue\n\n## Critical Context\n- /tmp/exact/path.txt"),
+                    .tool_calls = &.{},
+                    .usage = .{},
+                    .model = try allocator.dupe(u8, "test-model"),
+                };
+            }
+            state.main_calls += 1;
+            if (!state.first_failed) {
+                state.first_failed = true;
+                return error.ContextLengthExceeded;
+            }
+            return .{
+                .content = try allocator.dupe(u8, "after-compaction"),
+                .tool_calls = &.{},
+                .usage = .{},
+                .model = try allocator.dupe(u8, "test-model"),
+            };
+        }
+        fn supportsNativeTools(_: *anyopaque) bool {
+            return false;
+        }
+        fn getName(_: *anyopaque) []const u8 {
+            return "overflow-provider";
+        }
+        fn deinitFn(_: *anyopaque) void {}
+    };
+
+    const allocator = std.testing.allocator;
+    const vtable = Provider.VTable{
+        .chatWithSystem = OverflowProvider.chatWithSystem,
+        .chat = OverflowProvider.chat,
+        .supportsNativeTools = OverflowProvider.supportsNativeTools,
+        .getName = OverflowProvider.getName,
+        .deinit = OverflowProvider.deinitFn,
+    };
+    var state = State{};
+    const provider = Provider{ .ptr = @ptrCast(&state), .vtable = &vtable };
+    var noop = observability.NoopObserver{};
+    var agent = Agent{
+        .allocator = allocator,
+        .provider = provider,
+        .tools = &.{},
+        .tool_specs = try allocator.alloc(ToolSpec, 0),
+        .mem = null,
+        .observer = noop.observer(),
+        .model_name = "test-model",
+        .temperature = 0.7,
+        .workspace_dir = "/tmp",
+        .max_tool_iterations = 2,
+        .max_history_messages = 50,
+        .auto_save = false,
+        .history = .empty,
+        .total_tokens = 0,
+        .has_system_prompt = true,
+        .compact_context = true,
+    };
+    defer agent.deinit();
+
+    try agent.history.append(allocator, .{ .role = .system, .content = try allocator.dupe(u8, "sys") });
+    for (0..7) |idx| {
+        try agent.history.append(allocator, .{
+            .role = if (idx % 2 == 0) .user else .assistant,
+            .content = try std.fmt.allocPrint(allocator, "m{d}", .{idx}),
+        });
+    }
+
+    const response = try agent.turn("hello");
+    defer allocator.free(response);
+    try std.testing.expect(std.mem.indexOf(u8, response, "after-compaction") != null);
+    try std.testing.expectEqual(@as(u32, 1), state.summary_calls);
+    try std.testing.expectEqual(@as(u32, 2), state.main_calls);
+    // Summary message is now in history and preserves the exact path.
+    var found_summary = false;
+    for (agent.history.items) |msg| {
+        if (std.mem.indexOf(u8, msg.content, "<summary>") != null) {
+            found_summary = true;
+            try std.testing.expect(std.mem.indexOf(u8, msg.content, "/tmp/exact/path.txt") != null);
+        }
+    }
+    try std.testing.expect(found_summary);
+}
+
+test "compaction: long session compacts before next call" {
+    const State = struct {
+        main_calls: u32 = 0,
+        summary_calls: u32 = 0,
+        summary_before_main: bool = false,
+        first_request_had_summary: bool = false,
+    };
+    const ThresholdProvider = struct {
+        fn chatWithSystem(_: *anyopaque, allocator: std.mem.Allocator, _: ?[]const u8, _: []const u8, _: []const u8, _: f64) anyerror![]const u8 {
+            return allocator.dupe(u8, "");
+        }
+        fn chat(ptr: *anyopaque, allocator: std.mem.Allocator, req: providers.ChatRequest, _: []const u8, _: f64) anyerror!providers.ChatResponse {
+            const state: *State = @ptrCast(@alignCast(ptr));
+            const is_summary = req.messages.len > 0 and req.messages[0].role == .system and
+                std.mem.indexOf(u8, req.messages[0].content, "context summarization assistant") != null;
+            if (is_summary) {
+                state.summary_calls += 1;
+                if (state.main_calls == 0) state.summary_before_main = true;
+                return .{
+                    .content = try allocator.dupe(u8, "## Goal\nthreshold test\n\n## Constraints & Preferences\n(none)\n\n## Progress\n- [x] compacted\n\n## Key Decisions\n- (none)\n\n## Next Steps\n1. answer\n\n## Critical Context\n- /tmp/early/file.txt"),
+                    .tool_calls = &.{},
+                    .usage = .{},
+                    .model = try allocator.dupe(u8, "test-model"),
+                };
+            }
+            state.main_calls += 1;
+            if (state.main_calls == 1) {
+                for (req.messages) |msg| {
+                    if (std.mem.indexOf(u8, msg.content, "<summary>") != null) state.first_request_had_summary = true;
+                }
+            }
+            return .{
+                .content = try allocator.dupe(u8, "ok"),
+                .tool_calls = &.{},
+                .usage = .{ .prompt_tokens = 100, .completion_tokens = 5, .total_tokens = 105 },
+                .model = try allocator.dupe(u8, "test-model"),
+            };
+        }
+        fn supportsNativeTools(_: *anyopaque) bool {
+            return false;
+        }
+        fn getName(_: *anyopaque) []const u8 {
+            return "threshold-provider";
+        }
+        fn deinitFn(_: *anyopaque) void {}
+    };
+
+    const allocator = std.testing.allocator;
+    const vtable = Provider.VTable{
+        .chatWithSystem = ThresholdProvider.chatWithSystem,
+        .chat = ThresholdProvider.chat,
+        .supportsNativeTools = ThresholdProvider.supportsNativeTools,
+        .getName = ThresholdProvider.getName,
+        .deinit = ThresholdProvider.deinitFn,
+    };
+    var state = State{};
+    const provider = Provider{ .ptr = @ptrCast(&state), .vtable = &vtable };
+    var noop = observability.NoopObserver{};
+    var agent = Agent{
+        .allocator = allocator,
+        .provider = provider,
+        .tools = &.{},
+        .tool_specs = try allocator.alloc(ToolSpec, 0),
+        .mem = null,
+        .observer = noop.observer(),
+        .model_name = "test-model",
+        .temperature = 0.7,
+        .workspace_dir = "/tmp",
+        .max_tool_iterations = 2,
+        .max_history_messages = 50,
+        .auto_save = false,
+        .history = .empty,
+        .total_tokens = 0,
+        .has_system_prompt = true,
+        .compact_context = true,
+        .token_limit = 10_000,
+        .token_limit_override = 10_000,
+        .compaction_reserve_tokens = 2_000,
+    };
+    defer agent.deinit();
+
+    try agent.history.append(allocator, .{ .role = .system, .content = try allocator.dupe(u8, "sys") });
+    try agent.history.append(allocator, .{ .role = .user, .content = try allocator.dupe(u8, "old question") });
+    // Newest assistant usage says the context already measures 9,500 tokens on a
+    // 10,000-token window with a 2,000 reserve => compaction must happen before
+    // the next provider call.
+    try agent.history.append(allocator, .{
+        .role = .assistant,
+        .content = try allocator.dupe(u8, "old answer"),
+        .usage_prompt_tokens = 9_500,
+    });
+    try agent.history.append(allocator, .{ .role = .user, .content = try allocator.dupe(u8, "recent question") });
+
+    const response = try agent.turn("hello");
+    defer allocator.free(response);
+    try std.testing.expectEqual(@as(u32, 1), state.summary_calls);
+    try std.testing.expectEqual(@as(u32, 1), state.main_calls);
+    try std.testing.expect(state.summary_before_main);
+    try std.testing.expect(state.first_request_had_summary);
+    try std.testing.expect(agent.last_turn_compacted);
+    try std.testing.expectEqual(@as(u64, 10_000), agent.last_context_window);
+    try std.testing.expect(agent.last_context_estimate > 0);
 }
