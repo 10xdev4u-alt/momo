@@ -14,6 +14,8 @@ const builtin = @import("builtin");
 const std = @import("std");
 const std_compat = @import("compat");
 const build_options = @import("build_options");
+const team_enabled = build_options.enable_team or builtin.is_test;
+const web_ui_events_enabled = build_options.web_ui_events or builtin.is_test;
 const daemon = @import("daemon.zig");
 const doctor_mod = @import("doctor.zig");
 const health = @import("health.zig");
@@ -6123,12 +6125,94 @@ pub fn run(
             if (config_opt) |cfg| {
                 if (cfg.a2a.enabled) {
                     const vision_capable = if (local_agent_runtime_opt) |runtime| runtime.session_mgr.vision_capable else null;
-                    const card = a2a.handleAgentCard(req_allocator, cfg, vision_capable);
+                    var card: a2a.A2aResponse = undefined;
+                    if (comptime team_enabled) {
+                        const team_store: ?@import("memory/root.zig").SessionStore = if (local_agent_runtime_opt) |*runtime| runtime.session_mgr.session_store else null;
+                        const team_node_id: ?[]const u8 = blk: {
+                            var ident = @import("team.zig").loadOrCreateNodeIdentity(req_allocator, cfg, team_store) catch break :blk null;
+                            defer ident.deinit(req_allocator);
+                            break :blk req_allocator.dupe(u8, ident.node_id) catch null;
+                        };
+                        card = a2a.handleAgentCardWithNode(req_allocator, cfg, vision_capable, team_node_id);
+                    } else {
+                        card = if (comptime @import("team.zig").enabled) blk_card: {
+                            const team_mod = @import("team.zig");
+                            var tc = team_mod.loadTeamConfig(req_allocator, cfg) catch team_mod.TeamConfig{};
+                            defer tc.deinit(req_allocator);
+                            break :blk_card a2a.handleAgentCardWithNode(req_allocator, cfg, vision_capable, tc.server.node_id);
+                        } else a2a.handleAgentCard(req_allocator, cfg, vision_capable);
+                    }
                     response_status = card.status;
                     response_body = card.body;
                 } else {
                     response_status = "404 Not Found";
                     response_body = "{\"error\":\"a2a not enabled\"}";
+                }
+            } else {
+                response_status = "404 Not Found";
+                response_body = "{\"error\":\"not configured\"}";
+            }
+        } else if (if (comptime team_enabled) (std.mem.eql(u8, base_path, "/api/v1/node") or std.mem.eql(u8, base_path, "/api/v1/peers")) else false) {
+            // Team (Phase 5): node identity and peer roster.
+            const auth_header = extractHeader(raw, "Authorization");
+            const bearer = if (auth_header) |ah| extractBearerToken(ah) else null;
+            const pairing_guard = if (state.pairing_guard) |*guard| guard else null;
+            if (!isGenericGatewayEndpointAuthorized(pairing_guard, bearer, public_bind)) {
+                response_status = "401 Unauthorized";
+                response_body = "{\"error\":\"unauthorized\"}";
+            } else if (config_opt) |cfg| {
+                if (std.mem.eql(u8, base_path, "/api/v1/node")) {
+                    const team_store: ?@import("memory/root.zig").SessionStore = if (local_agent_runtime_opt) |*runtime| runtime.session_mgr.session_store else null;
+                    var ident = @import("team.zig").loadOrCreateNodeIdentity(req_allocator, cfg, team_store) catch {
+                        response_status = "500 Internal Server Error";
+                        response_body = "{\"error\":\"identity_unavailable\"}";
+                        continue;
+                    };
+                    defer ident.deinit(req_allocator);
+                    response_body = @import("team.zig").nodeJson(req_allocator, cfg, ident) catch {
+                        response_status = "500 Internal Server Error";
+                        response_body = "{\"error\":\"identity_unavailable\"}";
+                        continue;
+                    };
+                } else {
+                    response_body = @import("team.zig").peersJson(req_allocator, cfg) catch {
+                        response_status = "500 Internal Server Error";
+                        response_body = "{\"error\":\"peers_unavailable\"}";
+                        continue;
+                    };
+                }
+            } else {
+                response_status = "404 Not Found";
+                response_body = "{\"error\":\"not configured\"}";
+            }
+        } else if (if (comptime web_ui_events_enabled) (std.mem.eql(u8, base_path, "/api/v1/sessions") or std.mem.eql(u8, base_path, "/api/v1/models") or std.mem.eql(u8, base_path, "/api/v1/agents")) else false) {
+            // Additive web UI endpoints (Phase 5, -Dweb_ui_events).
+            const auth_header = extractHeader(raw, "Authorization");
+            const bearer = if (auth_header) |ah| extractBearerToken(ah) else null;
+            const pairing_guard = if (state.pairing_guard) |*guard| guard else null;
+            if (!isGenericGatewayEndpointAuthorized(pairing_guard, bearer, public_bind)) {
+                response_status = "401 Unauthorized";
+                response_body = "{\"error\":\"unauthorized\"}";
+            } else if (config_opt) |cfg| {
+                if (std.mem.eql(u8, base_path, "/api/v1/sessions")) {
+                    const ui_store: ?@import("memory/root.zig").SessionStore = if (local_agent_runtime_opt) |*runtime| runtime.session_mgr.session_store else null;
+                    response_body = buildUiSessionsJson(req_allocator, ui_store) catch {
+                        response_status = "500 Internal Server Error";
+                        response_body = "{\"error\":\"sessions_unavailable\"}";
+                        continue;
+                    };
+                } else if (std.mem.eql(u8, base_path, "/api/v1/models")) {
+                    response_body = buildUiModelsJson(req_allocator, cfg) catch {
+                        response_status = "500 Internal Server Error";
+                        response_body = "{\"error\":\"models_unavailable\"}";
+                        continue;
+                    };
+                } else {
+                    response_body = buildUiAgentsJson(req_allocator, cfg) catch {
+                        response_status = "500 Internal Server Error";
+                        response_body = "{\"error\":\"agents_unavailable\"}";
+                        continue;
+                    };
                 }
             } else {
                 response_status = "404 Not Found";
@@ -6421,6 +6505,95 @@ pub fn run(
             writeHttpResponse(&conn.stream, response_status, response_content_type, response_body);
         }
     }
+}
+
+// ── Web UI additive API (behind -Dweb_ui_events) ────────────────
+
+fn buildUiSessionsJson(allocator: std.mem.Allocator, store: ?@import("memory/root.zig").SessionStore) ![]u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    var w_alloc: std.Io.Writer.Allocating = .fromArrayList(allocator, &buf);
+    const w = &w_alloc.writer;
+    try w.writeAll("{\"sessions\":[");
+    if (store) |s| {
+        if (s.listSessions(allocator, 100, 0)) |sessions| {
+            defer @import("memory/root.zig").freeSessionInfos(allocator, sessions);
+            for (sessions, 0..) |sess, i| {
+                if (i > 0) try w.writeAll(",");
+                try w.writeAll("{\"session_key\":\"");
+                try jsonEscapeInto(w, sess.session_id);
+                try w.writeAll("\",\"created_at\":\"");
+                try jsonEscapeInto(w, sess.first_message_at);
+                try w.writeAll("\",\"last_active\":\"");
+                try jsonEscapeInto(w, sess.last_message_at);
+                try w.print("\",\"turn_count\":{d}}}", .{sess.message_count / 2});
+            }
+        } else |_| {}
+    }
+    try w.writeAll("]}");
+    buf = w_alloc.toArrayList();
+    return buf.toOwnedSlice(allocator);
+}
+
+fn buildUiModelsJson(allocator: std.mem.Allocator, cfg: *const Config) ![]u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    var w_alloc: std.Io.Writer.Allocating = .fromArrayList(allocator, &buf);
+    const w = &w_alloc.writer;
+    try w.writeAll("{\"default_provider\":\"");
+    try jsonEscapeInto(w, cfg.default_provider);
+    try w.writeAll("\",\"default_model\":");
+    if (cfg.default_model) |m| {
+        try w.writeAll("\"");
+        try jsonEscapeInto(w, m);
+        try w.writeAll("\"");
+    } else {
+        try w.writeAll("null");
+    }
+    try w.writeAll(",\"agents\":[");
+    for (cfg.agents, 0..) |a, i| {
+        if (i > 0) try w.writeAll(",");
+        try w.writeAll("{\"name\":\"");
+        try jsonEscapeInto(w, a.name);
+        try w.writeAll("\",\"provider\":\"");
+        try jsonEscapeInto(w, a.provider);
+        try w.writeAll("\",\"model\":\"");
+        try jsonEscapeInto(w, a.model);
+        try w.writeAll("\"}");
+    }
+    try w.writeAll("]}");
+    buf = w_alloc.toArrayList();
+    return buf.toOwnedSlice(allocator);
+}
+
+fn buildUiAgentsJson(allocator: std.mem.Allocator, cfg: *const Config) ![]u8 {
+    var buf: std.ArrayListUnmanaged(u8) = .empty;
+    errdefer buf.deinit(allocator);
+    var w_alloc: std.Io.Writer.Allocating = .fromArrayList(allocator, &buf);
+    const w = &w_alloc.writer;
+    try w.writeAll("{\"agents\":[{\"name\":\"main\",\"provider\":\"");
+    try jsonEscapeInto(w, cfg.default_provider);
+    try w.writeAll("\",\"model\":");
+    if (cfg.default_model) |m| {
+        try w.writeAll("\"");
+        try jsonEscapeInto(w, m);
+        try w.writeAll("\"");
+    } else {
+        try w.writeAll("null");
+    }
+    try w.writeAll("}");
+    for (cfg.agents) |a| {
+        try w.writeAll(",{\"name\":\"");
+        try jsonEscapeInto(w, a.name);
+        try w.writeAll("\",\"provider\":\"");
+        try jsonEscapeInto(w, a.provider);
+        try w.writeAll("\",\"model\":\"");
+        try jsonEscapeInto(w, a.model);
+        try w.writeAll("\"}");
+    }
+    try w.writeAll("]}");
+    buf = w_alloc.toArrayList();
+    return buf.toOwnedSlice(allocator);
 }
 
 // ── Tests ────────────────────────────────────────────────────────

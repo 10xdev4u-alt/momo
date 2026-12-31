@@ -382,6 +382,9 @@ pub fn build(b: *std.Build) void {
     const is_static = b.option(bool, "static", "Static build") orelse false;
     const enable_embedded_wasm3 = b.option(bool, "embedded_wasm3", "Embed wasm3 runtime into nullclaw binary (default: true; use -Dembedded_wasm3=false to disable)") orelse true;
     const app_version = b.option([]const u8, "version", "Version string embedded in the binary") orelse "dev";
+    const enable_team = b.option(bool, "enable_team", "Enable team-of-agents multi-node support (A2A delegation, node identity, portable sessions). Default: false") orelse false;
+    const web_ui_events = b.option(bool, "web_ui_events", "Enable additive web UI gateway endpoints. Default: false") orelse false;
+    const embed_ui = b.option(bool, "embed_ui", "Reserve embedded Momo Roam UI packaging. Default: false") orelse false;
     const channels_raw = b.option(
         []const u8,
         "channels",
@@ -505,6 +508,9 @@ pub fn build(b: *std.Build) void {
     build_options.addOption(bool, "enable_channel_web", enable_channel_web);
     build_options.addOption(bool, "enable_channel_max", enable_channel_max);
     build_options.addOption(bool, "enable_embedded_wasm3", enable_embedded_wasm3);
+    build_options.addOption(bool, "enable_team", enable_team);
+    build_options.addOption(bool, "web_ui_events", web_ui_events);
+    build_options.addOption(bool, "embed_ui", embed_ui);
     const build_options_module = build_options.createModule();
     const compat_module = b.createModule(.{
         .root_source_file = b.path("src/compat.zig"),

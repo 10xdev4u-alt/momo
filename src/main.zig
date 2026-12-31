@@ -214,6 +214,13 @@ pub fn main(init: std.process.Init) !void {
         }
     }
 
+    if (comptime yc.team.enabled) {
+        if (std.mem.eql(u8, args[1], "team")) {
+            try runTeamCommand(allocator, args[2..]);
+            return;
+        }
+    }
+
     const cmd = parseCommand(args[1]) orelse {
         std.debug.print("Unknown command: {s}\n\n", .{args[1]});
         printUsage();
@@ -6059,6 +6066,199 @@ fn saveAndPrintResult(
         std.debug.print("Authenticated successfully.\n", .{});
     }
     std.debug.print("\nTo use: set \"agents.defaults.model.primary\": \"openai-codex/{s}\" in config.json in your nullclaw config directory\n", .{yc.codex_support.DEFAULT_CODEX_MODEL});
+}
+
+fn readAllFileAlloc(allocator: std.mem.Allocator, path: []const u8, max_bytes: usize) ![]u8 {
+    if (std_compat.fs.path.isAbsolute(path)) {
+        const file = try std_compat.fs.openFileAbsolute(path, .{});
+        defer file.close();
+        return try file.readToEndAlloc(allocator, max_bytes);
+    }
+    return try std_compat.fs.cwd().readFileAlloc(allocator, path, max_bytes);
+}
+
+fn writeAllFile(path: []const u8, bytes: []const u8) !void {
+    const file = if (std_compat.fs.path.isAbsolute(path))
+        try std_compat.fs.createFileAbsolute(path, .{ .truncate = true, .read = false })
+    else
+        try std_compat.fs.cwd().createFile(path, .{ .truncate = true, .read = false });
+    defer file.close();
+    try file.writeAll(bytes);
+}
+
+fn printTeamUsage() void {
+    std.debug.print(
+        \\Usage: nullclaw team <command> [options]
+        \\
+        \\  node                               Print this node's identity JSON
+        \\  peers                              Print the peer registry JSON
+        \\  export <session> [--out FILE]      Export a session transcript (portable JSON)
+        \\  import <session> --in FILE         Import a portable transcript into a session
+        \\  delegate <peer> --prompt TEXT [--agent NAME] [--session ID] [--context TEXT]
+        \\                                     Delegate a task to a peer node over A2A
+        \\
+    , .{});
+}
+
+fn runTeamCommand(allocator: std.mem.Allocator, sub_args: []const []const u8) !void {
+    if (sub_args.len == 0) {
+        printTeamUsage();
+        std_compat.process.exit(1);
+    }
+    const subcmd = sub_args[0];
+
+    if (std.mem.eql(u8, subcmd, "node") or std.mem.eql(u8, subcmd, "peers")) {
+        var ctx = HistoryStoreContext.init(allocator, null) catch {
+            std.debug.print("Failed to load config/memory runtime for team command\n", .{});
+            std_compat.process.exit(1);
+        };
+        defer ctx.deinit();
+        const out = if (std.mem.eql(u8, subcmd, "node")) blk: {
+            var ident = try yc.team.loadOrCreateNodeIdentity(allocator, &ctx.cfg, ctx.session_store);
+            defer ident.deinit(allocator);
+            break :blk try yc.team.nodeJson(allocator, &ctx.cfg, ident);
+        } else try yc.team.peersJson(allocator, &ctx.cfg);
+        defer allocator.free(out);
+        const stdout = std_compat.fs.File.stdout();
+        try stdout.writeAll(out);
+        try stdout.writeAll("\n");
+        return;
+    }
+
+    if (std.mem.eql(u8, subcmd, "export")) {
+        if (sub_args.len < 2) {
+            printTeamUsage();
+            std_compat.process.exit(1);
+        }
+        const session = sub_args[1];
+        var out_path: ?[]const u8 = null;
+        var i: usize = 2;
+        while (i < sub_args.len) : (i += 1) {
+            if (std.mem.eql(u8, sub_args[i], "--out") and i + 1 < sub_args.len) {
+                i += 1;
+                out_path = sub_args[i];
+            } else {
+                std.debug.print("Unknown option: {s}\n", .{sub_args[i]});
+                std_compat.process.exit(1);
+            }
+        }
+        var ctx = HistoryStoreContext.init(allocator, null) catch {
+            std.debug.print("Failed to load config/memory runtime for team export\n", .{});
+            std_compat.process.exit(1);
+        };
+        defer ctx.deinit();
+        var ident = try yc.team.loadOrCreateNodeIdentity(allocator, &ctx.cfg, ctx.session_store);
+        defer ident.deinit(allocator);
+        const portable = yc.team.exportSessionJson(allocator, ctx.session_store, session, ident.node_id) catch |err| {
+            std.debug.print("Export failed: {s}\n", .{@errorName(err)});
+            std_compat.process.exit(1);
+        };
+        defer allocator.free(portable);
+        if (out_path) |p| {
+            try writeAllFile(p, portable);
+            std.debug.print("Exported session {s} ({d} bytes) to {s}\n", .{ session, portable.len, p });
+        } else {
+            const stdout = std_compat.fs.File.stdout();
+            try stdout.writeAll(portable);
+            try stdout.writeAll("\n");
+        }
+        return;
+    }
+
+    if (std.mem.eql(u8, subcmd, "import")) {
+        if (sub_args.len < 2) {
+            printTeamUsage();
+            std_compat.process.exit(1);
+        }
+        const session = sub_args[1];
+        var in_path: ?[]const u8 = null;
+        var i: usize = 2;
+        while (i < sub_args.len) : (i += 1) {
+            if (std.mem.eql(u8, sub_args[i], "--in") and i + 1 < sub_args.len) {
+                i += 1;
+                in_path = sub_args[i];
+            } else {
+                std.debug.print("Unknown option: {s}\n", .{sub_args[i]});
+                std_compat.process.exit(1);
+            }
+        }
+        const path = in_path orelse {
+            printTeamUsage();
+            std_compat.process.exit(1);
+        };
+        const portable = readAllFileAlloc(allocator, path, 32 * 1024 * 1024) catch |err| {
+            std.debug.print("Failed to read {s}: {s}\n", .{ path, @errorName(err) });
+            std_compat.process.exit(1);
+        };
+        defer allocator.free(portable);
+        var ctx = HistoryStoreContext.init(allocator, null) catch {
+            std.debug.print("Failed to load config/memory runtime for team import\n", .{});
+            std_compat.process.exit(1);
+        };
+        defer ctx.deinit();
+        const count = yc.team.importSessionJson(allocator, ctx.session_store, session, portable) catch |err| {
+            std.debug.print("Import failed: {s}\n", .{@errorName(err)});
+            std_compat.process.exit(1);
+        };
+        std.debug.print("Imported {d} entries into session {s}\n", .{ count, session });
+        return;
+    }
+
+    if (std.mem.eql(u8, subcmd, "delegate")) {
+        if (sub_args.len < 2) {
+            printTeamUsage();
+            std_compat.process.exit(1);
+        }
+        const peer = sub_args[1];
+        var prompt: ?[]const u8 = null;
+        var agent: ?[]const u8 = null;
+        var context: ?[]const u8 = null;
+        var session: ?[]const u8 = null;
+        var i: usize = 2;
+        while (i < sub_args.len) : (i += 1) {
+            if (std.mem.eql(u8, sub_args[i], "--prompt") and i + 1 < sub_args.len) {
+                i += 1;
+                prompt = sub_args[i];
+            } else if (std.mem.eql(u8, sub_args[i], "--agent") and i + 1 < sub_args.len) {
+                i += 1;
+                agent = sub_args[i];
+            } else if (std.mem.eql(u8, sub_args[i], "--context") and i + 1 < sub_args.len) {
+                i += 1;
+                context = sub_args[i];
+            } else if (std.mem.eql(u8, sub_args[i], "--session") and i + 1 < sub_args.len) {
+                i += 1;
+                session = sub_args[i];
+            } else {
+                std.debug.print("Unknown option: {s}\n", .{sub_args[i]});
+                std_compat.process.exit(1);
+            }
+        }
+        const p = prompt orelse {
+            printTeamUsage();
+            std_compat.process.exit(1);
+        };
+        var ctx = HistoryStoreContext.init(allocator, null) catch {
+            std.debug.print("Failed to load config for team delegate\n", .{});
+            std_compat.process.exit(1);
+        };
+        defer ctx.deinit();
+        const node_id = try yc.team.resolveNodeId(allocator, &ctx.cfg, ctx.session_store);
+        defer allocator.free(node_id);
+        var team_cfg = yc.team.loadTeamConfig(allocator, &ctx.cfg) catch yc.team.TeamConfig{};
+        defer team_cfg.deinit(allocator);
+        const report = yc.team.delegateToPeer(allocator, team_cfg.peers, node_id, peer, agent, session, p, context) catch |err| {
+            std.debug.print("Delegation failed: {s}\n", .{@errorName(err)});
+            std_compat.process.exit(1);
+        };
+        defer allocator.free(report);
+        const stdout = std_compat.fs.File.stdout();
+        try stdout.writeAll(report);
+        try stdout.writeAll("\n");
+        return;
+    }
+
+    printTeamUsage();
+    std_compat.process.exit(1);
 }
 
 fn printUsage() void {

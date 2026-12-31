@@ -4,6 +4,8 @@ const commands = @import("commands.zig");
 const memory_mod = @import("../memory/root.zig");
 const Agent = @import("root.zig").Agent;
 const providers = @import("../providers/root.zig");
+const team_mod = @import("../team.zig");
+const team_enabled = team_mod.enabled;
 
 pub const TurnPersistenceState = struct {
     history: []const Agent.OwnedMessage,
@@ -342,6 +344,19 @@ pub fn commitEntry(allocator: std.mem.Allocator, store: ?memory_mod.SessionStore
 pub fn commitUserEntry(allocator: std.mem.Allocator, store: ?memory_mod.SessionStore, session_key: ?[]const u8, text: []const u8) ?[]u8 {
     const json = encodeUserEntry(allocator, text) catch return null;
     defer allocator.free(json);
+    if (comptime team_enabled) {
+        // Team (Phase 5): entries arriving on a peer-qualified session carry a
+        // sender descriptor (`kind="agent"` + origin node).
+        if (team_mod.senderJsonForSession(allocator, session_key)) |sender| {
+            defer allocator.free(sender);
+            const s = store orelse return null;
+            const sid = session_key orelse return null;
+            if (!entryStoreSupported(s)) return null;
+            var entry = s.appendEntry(sid, "user", json, sender) catch return null;
+            defer entry.deinit(allocator);
+            return allocator.dupe(u8, entry.id) catch null;
+        }
+    }
     return commitEntry(allocator, store, session_key, "user", json);
 }
 
