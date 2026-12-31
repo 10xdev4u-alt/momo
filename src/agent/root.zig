@@ -4264,15 +4264,15 @@ pub const Agent = struct {
                         if (comptime web_ui_events.enabled) {
                             if (std.mem.indexOf(u8, msg, "approval required") != null) {
                                 if (self.pending_exec_command) |pending_cmd| {
-                                    const approval_id = std.fmt.allocPrint(tool_allocator, "{d}", .{self.pending_exec_id}) catch null;
-                                    const approval_action = std.fmt.allocPrint(tool_allocator, "shell: {s}", .{pending_cmd}) catch null;
-                                    if (approval_id != null and approval_action != null) {
-                                        emitWebUiEvent(.{ .approval_request = .{
-                                            .id = approval_id,
-                                            .action = approval_action.?,
-                                            .reason = msg,
-                                        } });
-                                    }
+                                    var id_buf: [32]u8 = undefined;
+                                    var action_buf: [512]u8 = undefined;
+                                    const approval_id = std.fmt.bufPrint(&id_buf, "{d}", .{self.pending_exec_id}) catch "";
+                                    const approval_action = std.fmt.bufPrint(&action_buf, "shell: {s}", .{pending_cmd}) catch pending_cmd;
+                                    emitWebUiEvent(.{ .approval_request = .{
+                                        .id = approval_id,
+                                        .action = approval_action,
+                                        .reason = msg,
+                                    } });
                                 }
                             }
                         }
