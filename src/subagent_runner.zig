@@ -49,6 +49,21 @@ fn buildSubagentSystemPrompt(
     );
 }
 
+/// Record the child session's parent link (W9 conversation lineage) as
+/// session documents: `parent_session_id` and `parent_entry_id`.
+pub fn recordSubagentLineage(
+    allocator: std.mem.Allocator,
+    store: memory_mod.SessionStore,
+    child_session_key: []const u8,
+    parent_session_id: ?[]const u8,
+) !void {
+    const parent = parent_session_id orelse return;
+    const json = try std.json.Stringify.valueAlloc(allocator, parent, .{});
+    defer allocator.free(json);
+    try store.setDocument(child_session_key, "parent_session_id", json);
+    try store.setDocument(child_session_key, "parent_entry_id", "\"\"");
+}
+
 /// Execute a spawned subagent task with the full agent tool loop, constrained
 /// to the restricted `subagentTools` tool set.
 pub fn runTaskWithTools(
@@ -82,6 +97,16 @@ pub fn runTaskWithTools(
     var mem_rt = memory_mod.initRuntime(allocator, &request.memory_config, request.workspace_dir);
     defer if (mem_rt) |*rt| rt.deinit();
     const mem_opt: ?memory_mod.Memory = if (mem_rt) |rt| rt.memory else null;
+    if (mem_rt) |*rt| {
+        if (rt.session_store) |store| {
+            if (request.task_id != 0) {
+                var key_buf: [48]u8 = undefined;
+                if (std.fmt.bufPrint(&key_buf, "subagent:{d}", .{request.task_id})) |child_key| {
+                    recordSubagentLineage(allocator, store, child_key, request.parent_session_id) catch {};
+                } else |_| {}
+            }
+        }
+    }
 
     const bootstrap_provider: ?bootstrap_mod.BootstrapProvider = bootstrap_mod.createProvider(
         allocator,
@@ -101,6 +126,7 @@ pub fn runTaskWithTools(
         .tools_config = request.tools_config,
         .bootstrap_provider = bootstrap_provider,
         .backend_name = request.memory_config.backend,
+        .allowlist = request.allowlist,
     });
     defer tools_mod.deinitTools(allocator, tools);
 
@@ -283,4 +309,20 @@ test "buildSubagentSystemPrompt includes installed skills before tool instructio
     try std.testing.expect(std.mem.indexOf(u8, prompt, "skill_read") != null);
     try std.testing.expect(std.mem.indexOf(u8, prompt, "Always stage before committing.") == null);
     try std.testing.expect(skills_idx < tools_idx);
+}
+
+test "subagent: records parent lineage document" {
+    const allocator = std.testing.allocator;
+    var mem = try memory_mod.SqliteMemory.init(allocator, ":memory:");
+    defer mem.deinit();
+    const store = mem.sessionStore();
+
+    try recordSubagentLineage(allocator, store, "subagent:7", "session-parent");
+    const parent = try store.getDocument(allocator, "subagent:7", "parent_session_id");
+    try std.testing.expect(parent != null);
+    defer allocator.free(parent.?);
+    try std.testing.expectEqualStrings("\"session-parent\"", parent.?);
+    const entry = try store.getDocument(allocator, "subagent:7", "parent_entry_id");
+    try std.testing.expect(entry != null);
+    defer allocator.free(entry.?);
 }

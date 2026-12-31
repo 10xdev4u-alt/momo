@@ -79,6 +79,11 @@ pub const TaskRunRequest = struct {
     allow_raw_url_chars: bool,
     configured_providers: []const config_types.ProviderEntry,
     observer: ?observability.Observer = null,
+    /// Parent agent tool allowlist to inherit (W7/W9).
+    allowlist: ?[]const []const u8 = null,
+    /// Subagent task id and origin session key for conversation lineage (W9).
+    task_id: u64 = 0,
+    parent_session_id: ?[]const u8 = null,
 };
 
 pub const TaskRunnerFn = *const fn (allocator: Allocator, request: TaskRunRequest) anyerror![]const u8;
@@ -99,6 +104,7 @@ const ThreadContext = struct {
 pub const SubagentManager = struct {
     allocator: Allocator,
     tasks: std.AutoHashMapUnmanaged(u64, *TaskState),
+    messages: std.AutoHashMapUnmanaged(u64, std.ArrayListUnmanaged([]u8)) = .empty,
     next_id: u64,
     mutex: std_compat.sync.Mutex,
     config: SubagentConfig,
@@ -186,6 +192,59 @@ pub const SubagentManager = struct {
             self.allocator.destroy(state);
         }
         self.tasks.deinit(self.allocator);
+        var msg_it = self.messages.iterator();
+        while (msg_it.next()) |entry| {
+            for (entry.value_ptr.items) |msg| self.allocator.free(msg);
+            entry.value_ptr.deinit(self.allocator);
+        }
+        self.messages.deinit(self.allocator);
+    }
+
+    pub const TaskInfo = struct {
+        id: u64,
+        status: TaskStatus,
+        label: []const u8,
+    };
+
+    /// Append a mid-work note or answer for a subagent task.
+    pub fn pushMessage(self: *SubagentManager, task_id: u64, message: []const u8) !void {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const copy = try self.allocator.dupe(u8, message);
+        errdefer self.allocator.free(copy);
+        const gop = try self.messages.getOrPut(self.allocator, task_id);
+        if (!gop.found_existing) gop.value_ptr.* = .empty;
+        try gop.value_ptr.append(self.allocator, copy);
+    }
+
+    pub fn messageCount(self: *SubagentManager, task_id: u64) usize {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        const list = self.messages.get(task_id) orelse return 0;
+        return list.items.len;
+    }
+
+    pub fn listTasks(self: *SubagentManager, allocator: Allocator) ![]TaskInfo {
+        self.mutex.lock();
+        defer self.mutex.unlock();
+        var infos: std.ArrayListUnmanaged(TaskInfo) = .empty;
+        errdefer infos.deinit(allocator);
+        var it = self.tasks.iterator();
+        while (it.next()) |entry| {
+            const state = entry.value_ptr.*;
+            try infos.append(allocator, .{ .id = entry.key_ptr.*, .status = state.status, .label = state.label });
+        }
+        std.mem.sort(TaskInfo, infos.items, {}, struct {
+            fn less(_: void, a: TaskInfo, b: TaskInfo) bool {
+                return a.id < b.id;
+            }
+        }.less);
+        return try infos.toOwnedSlice(allocator);
+    }
+
+    pub fn freeTaskInfos(self: *SubagentManager, allocator: Allocator, tasks: []TaskInfo) void {
+        _ = self;
+        allocator.free(tasks);
     }
 
     /// Spawn a background subagent. Returns task_id immediately.
@@ -318,12 +377,16 @@ pub const SubagentManager = struct {
     }
 
     fn formatTaskCompletionContent(allocator: Allocator, label: []const u8, result: ?[]const u8, err_msg: ?[]const u8) ![]u8 {
+        // Sender block (W9): attribute the report to the subagent, matching the
+        // <sender kind=.../> format used for people and peer agents.
+        const sender = try std.fmt.allocPrint(allocator, "<sender kind=\"subagent\" id=\"spawn:{s}\" name=\"{s}\"/>\n", .{ label, label });
+        defer allocator.free(sender);
         return if (result) |r|
-            try std.fmt.allocPrint(allocator, "[Subagent '{s}' completed]\n{s}", .{ label, r })
+            try std.fmt.allocPrint(allocator, "{s}[Subagent '{s}' completed]\n{s}", .{ sender, label, r })
         else if (err_msg) |e|
-            try std.fmt.allocPrint(allocator, "[Subagent '{s}' failed]\n{s}", .{ label, e })
+            try std.fmt.allocPrint(allocator, "{s}[Subagent '{s}' failed]\n{s}", .{ sender, label, e })
         else
-            try std.fmt.allocPrint(allocator, "[Subagent '{s}' finished]", .{label});
+            try std.fmt.allocPrint(allocator, "{s}[Subagent '{s}' finished]", .{ sender, label });
     }
 
     /// Mark a task as completed or failed. Thread-safe.
@@ -576,6 +639,7 @@ fn subagentThreadFn(ctx: *ThreadContext) void {
     var explicit_api_key: ?[]const u8 = null;
     var effective_workspace = ctx.manager.workspace_dir;
     var resolved_workspace: ?[]const u8 = null;
+    var inherited_allowlist: ?[]const []const u8 = null;
     defer if (resolved_workspace) |workspace_dir| ctx.manager.allocator.free(workspace_dir);
 
     if (ctx.agent_name) |agent_name| {
@@ -589,6 +653,7 @@ fn subagentThreadFn(ctx: *ThreadContext) void {
         explicit_api_key = agent_cfg.api_key;
         if (agent_cfg.system_prompt) |sp| system_prompt = sp;
         if (agent_cfg.temperature) |t| temperature = t;
+        inherited_allowlist = agent_cfg.tools;
         if (agent_cfg.workspace_path) |workspace_path| {
             resolved_workspace = resolveWorkspacePath(
                 ctx.manager.allocator,
@@ -633,6 +698,9 @@ fn subagentThreadFn(ctx: *ThreadContext) void {
             .allow_raw_url_chars = ctx.manager.allow_raw_url_chars,
             .configured_providers = ctx.manager.configured_providers,
             .observer = ctx.manager.observer,
+            .allowlist = inherited_allowlist,
+            .task_id = ctx.task_id,
+            .parent_session_id = if (ctx.manager.tasks.get(ctx.task_id)) |st| st.session_key else null,
         };
 
         const result = runner(ctx.manager.allocator, request) catch |err| {

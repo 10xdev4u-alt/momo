@@ -446,6 +446,11 @@ pub const AgentConfig = struct {
     /// Per-turn MCP tool filtering. Empty slice = no filtering (all tools included).
     /// See ToolFilterGroup for semantics.
     tool_filter_groups: []const ToolFilterGroup = &.{},
+    /// Deferred tool discovery mode (W8): "auto" (activate past the count
+    /// threshold), "always", or "off".
+    tool_discovery: []const u8 = "auto",
+    /// Offered-tool count above which "auto" deferred discovery activates.
+    tool_discovery_threshold: usize = 12,
     /// List of models that do not support image/vision input.
     /// When image markers are detected and the model is in this list,
     /// the agent will skip processing images instead of returning an error.
@@ -1889,6 +1894,30 @@ pub const DelegateAgentConfig = struct {
 
 // ── Named agent config (for agents map in JSON) ────────────────
 
+/// Named bundle of tools for a per-agent tool surface (W7). Generalises the
+/// MCP-only filter groups to every tool: a group with `always` is merged into
+/// the agent allowlist; a group without it activates only when the user
+/// message contains one of its keywords.
+pub const ToolGroupConfig = struct {
+    name: []const u8 = "",
+    always: bool = false,
+    /// Exact tool names or glob patterns (`*` wildcard).
+    tools: []const []const u8 = &.{},
+    /// Case-insensitive keywords that activate a dynamic group.
+    keywords: []const []const u8 = &.{},
+};
+
+/// Per-agent compaction overrides (W7). Each field left null falls back to the
+/// global `agent.compaction_*` settings.
+pub const AgentCompactionOverride = struct {
+    keep_recent: ?u32 = null,
+    max_summary_chars: ?u32 = null,
+    max_source_chars: ?u32 = null,
+    reserve_tokens: ?u64 = null,
+    keep_recent_tokens: ?u64 = null,
+    model: ?[]const u8 = null,
+};
+
 pub const NamedAgentConfig = struct {
     name: []const u8,
     provider: []const u8,
@@ -1904,6 +1933,12 @@ pub const NamedAgentConfig = struct {
     /// outbound provider messages so user data does not leak to remote LLMs.
     /// Default true (secure-by-default). Disable explicitly for known-local-only agents.
     enable_pii_redaction: bool = true,
+    /// Tool allowlist (exact names or glob patterns). Null means every tool that
+    /// the runtime builds; an empty list means no tools except `always` groups.
+    tools: ?[]const []const u8 = null,
+    tool_groups: []const ToolGroupConfig = &.{},
+    compaction: ?AgentCompactionOverride = null,
+    max_turns: ?u32 = null,
 };
 
 // ── MCP Server Config ──────────────────────────────────────────

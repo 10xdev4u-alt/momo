@@ -217,6 +217,8 @@ pub const PromptContext = struct {
     profile_system_prompt: ?[]const u8 = null,
     active_skill_section: ?[]const u8 = null,
     history_tools_enabled: bool = false,
+    /// Compact namespace summary emitted when deferred tool discovery is active (W8).
+    tool_namespace_section: ?[]const u8 = null,
 };
 
 /// Build a lightweight fingerprint for workspace prompt files.
@@ -2733,6 +2735,13 @@ fn renderToolsProtocolSection(allocator: std.mem.Allocator, raw_ctx: *const anyo
     return try buf.toOwnedSlice(allocator);
 }
 
+fn renderToolNamespacesSection(allocator: std.mem.Allocator, raw_ctx: *const anyopaque) !?[]u8 {
+    const ctx = sectionCtx(raw_ctx);
+    const sec = ctx.tool_namespace_section orelse return null;
+    if (sec.len == 0) return null;
+    return try allocator.dupe(u8, sec);
+}
+
 fn renderAgentProfileSection(allocator: std.mem.Allocator, raw_ctx: *const anyopaque) !?[]u8 {
     const ctx = sectionCtx(raw_ctx);
     const profile_prompt = ctx.profile_system_prompt orelse return null;
@@ -2778,6 +2787,7 @@ pub const prompt_section_defs = [_]sections_mod.SectionDef{
     .{ .key = "web_search", .render = renderWebSearchSection },
     .{ .key = "environment", .render = renderEnvironmentSection },
     .{ .key = "tools_protocol", .render = renderToolsProtocolSection },
+    .{ .key = "tool_namespaces", .render = renderToolNamespacesSection },
     .{ .key = "agent_profile", .render = renderAgentProfileSection },
     .{ .key = "active_skill", .tag = false, .render = renderActiveSkillSection },
     .{ .key = "capabilities", .tag = false, .render = renderCapabilitiesSection },

@@ -1327,7 +1327,7 @@ pub const SessionManager = struct {
         var project_ctx = onboard.ProjectContext{};
         onboard.scaffoldWorkspace(self.allocator, workspace_dir, &project_ctx, bootstrap_provider) catch {};
 
-        const runtime_tools = tools_mod.allTools(self.allocator, workspace_dir, .{
+        const runtime_tools_built = tools_mod.allTools(self.allocator, workspace_dir, .{
             .http_enabled = self.config.http_request.enabled,
             .http_allowed_domains = self.config.http_request.allowed_domains,
             .http_max_response_size = self.config.http_request.max_response_size,
@@ -1350,6 +1350,24 @@ pub const SessionManager = struct {
             .sandbox_backend = self.config.security.sandbox.backend,
             .sandbox_enabled = self.config.sandboxEnabled(),
         }) catch &.{};
+        // Per-agent tool allowlist + always groups (W7): a profile configured
+        // with `tools` gets exactly those tools; null keeps the full runtime set.
+        const runtime_tools: []const tools_mod.Tool = blk: {
+            if (named_agent) |profile| {
+                if (profile.tools != null or profile.tool_groups.len > 0) {
+                    if (runtime_tools_built.len > 0) {
+                        const filtered = tools_mod.filterToolsByPolicy(
+                            self.allocator,
+                            @constCast(runtime_tools_built),
+                            profile.tools,
+                            profile.tool_groups,
+                        ) catch break :blk runtime_tools_built;
+                        break :blk filtered;
+                    }
+                }
+            }
+            break :blk runtime_tools_built;
+        };
         errdefer if (runtime_tools.len > 0) tools_mod.deinitTools(self.allocator, runtime_tools);
 
         runtime.* = .{

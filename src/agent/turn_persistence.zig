@@ -307,6 +307,14 @@ pub fn encodeSystemEntry(allocator: std.mem.Allocator, baseline: bool, entries: 
     });
 }
 
+pub fn encodeToolSurfaceEntry(allocator: std.mem.Allocator, tools_added: []const []const u8, tools_removed: []const []const u8) ![]u8 {
+    return std.json.Stringify.valueAlloc(allocator, .{
+        .baseline = false,
+        .tools_added = tools_added,
+        .tools_removed = tools_removed,
+    }, .{});
+}
+
 pub fn encodeMarkerEntry(allocator: std.mem.Allocator, summary: []const u8, head: []const u8) ![]u8 {
     return std.json.Stringify.valueAlloc(allocator, .{
         .summary = summary,
@@ -834,4 +842,37 @@ test "persistence: crash mid-request resumes or marks interrupted" {
     try std.testing.expectEqual(providers.Role.tool, state.messages[2].role);
     try std.testing.expectEqualStrings("call_sleep", state.messages[2].tool_call_id.?);
     try std.testing.expect(std.mem.startsWith(u8, state.messages[2].content, "Interrupted"));
+}
+
+test "retry: crash restarts limited to 5" {
+    const allocator = std.testing.allocator;
+    var mem = try memory_mod.SqliteMemory.init(allocator, ":memory:");
+    defer mem.deinit();
+    const store = mem.sessionStore();
+    const sid = "restart-limit-session";
+    const task_id = try newId(allocator);
+    defer allocator.free(task_id);
+    try store.saveTask(.{ .id = task_id, .session_id = sid, .kind = "generation", .state = "running" });
+
+    var restarts_before_bail: u32 = 0;
+    var saw_failed = false;
+    var i: u32 = 0;
+    while (i < 8) : (i += 1) {
+        _ = recoverInterruptedTasks(store, allocator, sid);
+        const tasks = try store.listTasks(allocator, sid, null);
+        defer memory_mod.freeSessionTasks(allocator, tasks);
+        try std.testing.expectEqual(@as(usize, 1), tasks.len);
+        if (std.mem.eql(u8, tasks[0].state, "failed")) {
+            saw_failed = true;
+            try std.testing.expectEqual(MAX_TASK_RESTARTS, tasks[0].restarts);
+            break;
+        }
+        try std.testing.expect(std.mem.eql(u8, tasks[0].state, "interrupted"));
+        restarts_before_bail = tasks[0].restarts;
+        // Simulate another crash while running (keeping the restart count).
+        try store.updateTask(task_id, "running", null, tasks[0].restarts);
+    }
+    try std.testing.expectEqual(@as(u32, MAX_TASK_RESTARTS - 1), restarts_before_bail);
+    try std.testing.expectEqual(@as(u32, 5), MAX_TASK_RESTARTS);
+    try std.testing.expect(saw_failed);
 }
