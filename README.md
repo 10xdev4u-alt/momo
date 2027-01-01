@@ -286,6 +286,235 @@ nullclaw migrate openclaw --dry-run
 nullclaw migrate openclaw
 ```
 
+## Run a team of Momo nodes
+
+A team is two or more Momo gateways, each with its own node id and
+`NULLCLAW_HOME`, that hand work to each other over A2A (`delegate_to_peer`) and
+exchange portable session transcripts (`momo.session.v1`).
+
+The team code is compiled out of the default build. Both flags are off by
+default:
+
+| Flag | Compiles in |
+|------|-------------|
+| `-Denable_team=true` | node identity (`/api/v1/node`), peer registry (`/api/v1/peers`), `delegate_to_peer`, the `momo team` commands, peer-qualified sessions |
+| `-Dweb_ui_events=true` | read-only `GET /api/v1/sessions`, `/api/v1/models`, `/api/v1/agents` |
+
+```bash
+# Option A — rolling release asset (what deploy/install.sh --team downloads;
+# it falls back to momo-linux-x86_64-ui-events, the same flags-on build)
+curl -fsSL -o /usr/local/bin/momo-team \
+  https://github.com/10xdev4u-alt/momo/releases/download/latest/momo-linux-x86_64-team
+chmod +x /usr/local/bin/momo-team
+
+# Option B — build from source (Zig 0.16.0)
+zig build -Doptimize=ReleaseSmall -Dtarget=x86_64-linux-musl \
+  -Denable_team=true -Dweb_ui_events=true --prefix zig-out-team
+```
+
+Measured on `main` @ `e92354ad` (2027-01-01): the team build is **5,757,632
+bytes** (sha256 `336928e576deb0c6…`); the default flags-off rolling release
+`momo-linux-x86_64` is 5,706,160 bytes (sha256 `447dedbc573ccf0f…`). CI
+publishes the flags-on build as `momo-linux-x86_64-ui-events` and
+`momo-linux-x86_64-team`; if neither asset is present, use option B.
+
+### 1. Install two nodes
+
+[`deploy/install.sh`](deploy/install.sh) downloads the binary, writes
+`config.json`, installs [`deploy/momo-gateway@.service`](deploy/momo-gateway@.service)
+and starts the gateway. Run it once per node with a distinct `--node-id`,
+`--port` and data directory:
+
+```bash
+git clone https://github.com/10xdev4u-alt/momo /opt/momo
+
+# node A — 127.0.0.1:3000, accepts peer calls with token-a
+sudo bash /opt/momo/deploy/install.sh --team \
+  --node-id node-a --port 3000 --team-id team-1 \
+  --peer-token token-a \
+  --peer 'node-b=http://127.0.0.1:3001|token-b' \
+  --provider openrouter --model anthropic/claude-sonnet-4 --api-key "$OPENROUTER_API_KEY"
+
+# node B — 127.0.0.1:3001, accepts peer calls with token-b
+sudo bash /opt/momo/deploy/install.sh --team \
+  --node-id node-b --port 3001 --team-id team-1 \
+  --peer-token token-b \
+  --peer 'node-a=http://127.0.0.1:3000|token-a' \
+  --provider openrouter --model anthropic/claude-sonnet-4 --api-key "$OPENROUTER_API_KEY"
+```
+
+- `--peer 'id=URL|TOKEN'` adds a `peers[]` entry. The token is the bearer token the
+  **remote** node accepts (its `--peer-token`).
+- `--peer-token TOKEN` sets `gateway.require_pairing=true` and
+  `gateway.paired_tokens=["TOKEN"]`. Without it the node runs with
+  `require_pairing=false`, which is only safe on a loopback bind.
+- The node's data directory is `/var/lib/momo/<node-id>` (that is
+  `NULLCLAW_HOME`); the units are `momo-gateway@node-a` and `momo-gateway@node-b`,
+  configured from `/etc/momo/nodes/<node-id>.env`.
+- `--no-service` writes the same files and backgrounds the gateway
+  (`<home>/gateway.log`) on hosts without systemd. `--binary PATH` installs a
+  locally built binary instead of downloading one.
+
+Each node's `config.json` ends up like this (`node-a`):
+
+```json
+{
+  "models": { "providers": { "openrouter": { "api_key": "<key>" } } },
+  "agents": { "defaults": { "model": { "provider": "openrouter", "primary": "anthropic/claude-sonnet-4" } } },
+  "gateway": { "host": "127.0.0.1", "port": 3000, "require_pairing": true, "paired_tokens": ["token-a"] },
+  "a2a": { "enabled": true, "name": "node-a", "url": "http://127.0.0.1:3000" },
+  "server": { "node_id": "node-a", "name": "node-a", "base_url": "http://127.0.0.1:3000", "team_id": "team-1" },
+  "peers": [ { "id": "node-b", "url": "http://127.0.0.1:3001", "agents": ["main"], "token": "token-b" } ],
+  "memory": { "backend": "sqlite" }
+}
+```
+
+`momo team` (below) reads `NULLCLAW_HOME` to find that file, so prefix local
+commands with `NULLCLAW_HOME=/var/lib/momo/node-a` when you are not the service
+user.
+
+### 2. Node identity
+
+`server.node_id` is the node's durable identity. Leave it unset and the node
+mints a UUIDv7 on first boot and persists it in its SQLite `session_documents`
+under `__team_node__/identity`.
+
+```bash
+curl -s -H "Authorization: Bearer token-a" http://127.0.0.1:3000/api/v1/node
+curl -s -H "Authorization: Bearer token-b" http://127.0.0.1:3001/api/v1/node
+NULLCLAW_HOME=/var/lib/momo/node-a momo team node   # same document, no HTTP
+```
+
+Returns `node_id`, `name`, `base_url`, optional `team_id` and the node's
+capabilities (agents, models, channels), e.g.
+`{"node_id":"node-a","name":"node-a","base_url":"http://127.0.0.1:3000","team_id":"team-1","capabilities":{"agents":["main"],"models":["..."],"channels":["cli","...","web"]}}`.
+Without the node's bearer token the route answers `401`. The public
+`GET /.well-known/agent-card.json` also advertises `nodeId`.
+`server.team_id` is metadata reported here; it does not affect routing.
+
+### 3. Peer registry
+
+`peers[]` in `config.json` is the outbound roster: whatever A can call. Read it
+back with the gateway (tokens are never returned, only `has_token`):
+
+```bash
+curl -s -H "Authorization: Bearer token-a" http://127.0.0.1:3000/api/v1/peers
+NULLCLAW_HOME=/var/lib/momo/node-a momo team peers
+```
+
+```json
+{"peers":[{"id":"node-b","url":"http://127.0.0.1:3001","has_token":true,"agents":["main"]}]}
+```
+
+### 4. Delegate work to a peer (`delegate_to_peer`)
+
+Two ways to send a task from A to B over A2A:
+
+```bash
+# CLI: direct A2A call to the peer
+NULLCLAW_HOME=/var/lib/momo/node-a momo team delegate node-b \
+  --prompt "Reply with the single word: pong" --session sess-demo
+
+# Agent tool: the model can call delegate_to_peer itself
+#   delegate_to_peer({"peer":"node-b","prompt":"...","agent":"main","session":"sess-demo","context":"..."})
+```
+
+The request is a JSON-RPC `message/send` posted to `<peer url>/a2a` with
+`metadata.origin_node` (the caller's node id) and optional `metadata.agent`.
+The target runs its own agent and returns the report text, which the CLI prints
+and the tool returns to the calling model.
+
+On the target, the delegated conversation is stored under a peer-qualified
+session key:
+
+```
+peer:<origin node>:agent:<agent>:<session>
+```
+
+Every entry in it records `sender = {"kind":"agent","node_id":"<origin>"}` and
+`origin_node_id`, so the transcript shows who sent the task.
+
+### 5. Read the peer transcript and move sessions
+
+`momo team export <session> [--out FILE]` prints a `momo.session.v1` document.
+`momo team import <session> --in FILE` writes it into another node preserving
+entry ids, order, origin node and sender blocks.
+
+```bash
+# B: inspect what A asked for
+NULLCLAW_HOME=/var/lib/momo/node-b momo team export "peer:node-a:agent:main:sess-demo" | jq
+
+# A → file → B: portable transcript handoff
+NULLCLAW_HOME=/var/lib/momo/node-a momo team export sess-local --out session.json
+NULLCLAW_HOME=/var/lib/momo/node-b momo team import sess-local --in session.json
+```
+
+B's transcript for the delegation in step 4 (abridged from
+`momo team export "peer:node-a:agent:main:sess-demo"`):
+
+```json
+{
+  "format": "momo.session.v1",
+  "exported_by_node": "node-b",
+  "session_key": "peer:node-a:agent:main:sess-demo",
+  "entries": [
+    {
+      "id": "01a2d1c1-d5b8-778a-a1f4-f2f71fac7da9",
+      "seq": 1,
+      "kind": "user",
+      "origin_node_id": "node-a",
+      "sender": { "kind": "agent", "node_id": "node-a" },
+      "data": { "text": "Reply with the single word: pong" },
+      "created_at": "2027-01-01 14:57:51"
+    },
+    {
+      "id": "01a2d1c1-d6d5-7e53-a372-f23ee524cf49",
+      "seq": 2,
+      "kind": "assistant",
+      "origin_node_id": "",
+      "sender": null,
+      "data": { "text": "B report: received task: Reply with the single word: pong", "usage": { "prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15 } },
+      "created_at": "2027-01-01 14:57:51"
+    }
+  ]
+}
+```
+
+The delegated task on A therefore shows up on B with `sender.kind = "agent"`,
+`sender.node_id = "node-a"` and `origin_node_id = "node-a"`; the assistant
+answer stays local to B (`sender: null`).
+
+### 6. Shared memory (`memory.instance_id`)
+
+Sessions stay per node; the shared knowledge namespace is meant to be
+`memory.instance_id`: set the same value on every team node, and the memory
+engines that already take an instance id (Redis, PostgreSQL, ClickHouse) scope
+their keys by it.
+
+```json
+"memory": { "backend": "postgres", "instance_id": "team-1",
+            "postgres": { "url": "postgresql://momo:…@10.0.0.5:5432/momo" } }
+```
+
+**Status in this build:** `memory.instance_id` is defined on the memory config
+struct (`src/config_types.zig`) but the JSON config loader does not read it and
+the memory runtime does not forward it to the engines yet, so each node uses its
+own store (SQLite `memory.db` under `NULLCLAW_HOME`). Today cross-node knowledge
+moves with `delegate_to_peer` and `momo team export`/`import`.
+
+### 7. End-to-end check
+
+`scripts/team_e2e.sh` starts a mock OpenAI provider and two gateways on random
+ports, checks `/api/v1/node` and `/api/v1/peers`, delegates A → B, asserts that
+B's exported transcript carries `sender.kind="agent"` and `origin_node_id`, and
+round-trips a session A → B:
+
+```bash
+bash scripts/team_e2e.sh ./zig-out-team/bin/nullclaw
+```
+
+Systemd and Docker packaging for the same nodes live in [`deploy/`](deploy/README.md).
+
 ## Edge MVP (Hybrid Host + WASM Logic)
 
 If you want edge deployment (Cloudflare Worker) with Telegram + OpenAI while keeping agent policy in WASM, see:
@@ -853,7 +1082,7 @@ See [Gateway API docs](docs/en/gateway-api.md) for full A2A reference including 
 
 ### Team of agents (multi-node, Phase 5)
 
-Multi-node support is compiled out of the default build behind default-off flags. The rolling `momo-linux-x86_64-ui-events` release asset is built with both `-Denable_team=true -Dweb_ui_events=true` (5,757,632 bytes); to build it yourself:
+Step-by-step setup lives in [Run a team of Momo nodes](#run-a-team-of-momo-nodes); this section is the protocol reference. Multi-node support is compiled out of the default build behind default-off flags. The rolling `momo-linux-x86_64-ui-events` release asset (also published as `momo-linux-x86_64-team`) is built with both `-Denable_team=true -Dweb_ui_events=true` (5,757,632 bytes); to build it yourself:
 
 ```bash
 zig build -Doptimize=ReleaseSmall -Dtarget=x86_64-linux-musl -Denable_team=true -Dweb_ui_events=true
@@ -873,7 +1102,7 @@ Config (`config.json`):
 ```
 
 - `server.node_id` overrides the node identity; when unset the node mints a UUIDv7 on first boot and persists it in its SQLite `session_documents` (`__team_node__/identity`).
-- Shared memory across nodes: set the same `memory.instance_id` in every node's `config.json` (with Postgres or Redis memory backends) so all team nodes read and write one knowledge namespace. `server.team_id` is reported in `/api/v1/node` and used as metadata only.
+- `server.team_id` is reported in `/api/v1/node` and used as metadata only. `memory.instance_id` is not read from `config.json` in this build; see [Shared memory](#6-shared-memory-memoryinstance_id) in the walkthrough above.
 - `GET /api/v1/node` returns the node identity and capabilities; `GET /api/v1/peers` returns the peer roster (never tokens). `/.well-known/agent-card.json` advertises `nodeId`.
 - Cross-node delegation: the `delegate_to_peer` tool (model-invoked) or `nullclaw team delegate <peer> --prompt "..." [--agent NAME] [--session ID]`. The request carries `metadata.origin_node` (and optional `metadata.agent`) over A2A; the target records the session as `peer:<origin>:agent:<agent>:<session>` and writes `sender = {"kind":"agent","node_id":"<origin>"}` plus `origin_node_id` on the delegated entry. The caller receives the target's report.
 - Portable sessions: `nullclaw team export <session> [--out FILE]` writes a `momo.session.v1` JSON document; `nullclaw team import <session> --in FILE` imports it preserving entry ids, order, origin node and sender blocks so the transcript replays identically.
