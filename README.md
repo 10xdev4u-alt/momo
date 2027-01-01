@@ -10,7 +10,7 @@ Want a simpler way to install and configure nullclaw with a UI? Try [nullhub](ht
 
 <p align="center">
   <strong>Null overhead. Null compromise. 100% Zig. 100% Agnostic.</strong><br>
-  <strong>5.5 MB binary (measured ReleaseSmall, x86_64-linux). ~1 MB RAM. Boots in <2 ms. Runs on anything with a CPU.</strong>
+  <strong>5.7 MB binary (measured ReleaseSmall, x86_64-linux: 5,706,160 bytes). ~1 MB RAM. Boots in <2 ms. Runs on anything with a CPU.</strong>
 </p>
 
 <p align="center">
@@ -26,12 +26,12 @@ The smallest fully autonomous AI assistant infrastructure — a static Zig binar
 Docs: [English](docs/en/README.md) · [中文](docs/zh/README.md) · [Contributing](CONTRIBUTING.md) · [Discord](https://discord.gg/Bfmdua22Ud)
 
 ```
-5.5 MB binary · <2 ms startup · 7,500+ tests · 50+ providers · 19 channels · Pluggable everything
+5.7 MB binary · <2 ms startup · 7,500+ tests · 50+ providers · 19 channels · Pluggable everything
 ```
 
 ### Features
 
-- **Small:** 5.5 MB static binary (measured ReleaseSmall build, x86_64-linux; the earlier 678 KB figure does not reproduce from the current checkout) — no runtime, no VM, no framework overhead.
+- **Small:** 5.7 MB static binary (measured ReleaseSmall build, x86_64-linux: 5,706,160 bytes; the earlier 678 KB figure does not reproduce from the current checkout) — no runtime, no VM, no framework overhead.
 - **Near-Zero Memory:** ~1 MB peak RSS. Runs comfortably on the cheapest ARM SBCs and microcontrollers.
 - **Instant Startup:** <2 ms on Apple Silicon, <8 ms on a 0.8 GHz edge core.
 - **True Portability:** Single self-contained binary across ARM, x86, and RISC-V. Drop it anywhere, it just runs.
@@ -53,7 +53,7 @@ Local machine benchmark (macOS arm64, Feb 2026), normalized for 0.8 GHz edge har
 | **Language** | TypeScript | Python | Go | Rust | **Zig** |
 | **RAM** | > 1 GB | > 100 MB | < 10 MB | < 5 MB | **~1 MB** |
 | **Startup (0.8 GHz)** | > 500 s | > 30 s | < 1 s | < 10 ms | **< 8 ms** |
-| **Binary Size** | ~28 MB (dist) | N/A (Scripts) | ~8 MB | ~8.8 MB | **5.5 MB** |
+| **Binary Size** | ~28 MB (dist) | N/A (Scripts) | ~8 MB | ~8.8 MB | **5.7 MB** |
 | **Tests** | — | — | — | 1,017 | **5,300+** |
 | **Source Files** | ~400+ | — | — | ~120 | **~230** |
 | **Cost** | Mac Mini $599 | Linux SBC ~$50 | Linux Board $10 | Any $10 hardware | **Any $5 hardware** |
@@ -120,11 +120,22 @@ nullclaw --help
 
 ### 2) Prebuilt Linux binary (GitHub Actions)
 
-CI builds the release binary on every push and publishes the latest `main` build to the rolling `latest` release tag, so a Linux x86_64 server can pull it without cloning or compiling:
+CI builds two static x86_64 Linux (`x86_64-linux-musl`) ReleaseSmall binaries on every push and publishes both to the rolling `latest` release tag on `main`, so a Linux server can pull them without cloning or compiling:
+
+| Asset | Build flags | Measured size | What it adds |
+|---|---|---|---|
+| `momo-linux-x86_64` | default (no flags) | 5,706,160 B (5.7 MB) | Base harness, channels, gateway. `/api/v1/sessions` and other UI endpoints return 404. |
+| `momo-linux-x86_64-ui-events` | `-Dweb_ui_events=true -Denable_team=true` | 5,757,632 B (5.8 MB) | Roam UI events: read-only `GET /api/v1/sessions`, `/api/v1/models`, `/api/v1/agents` plus web-channel `tool_call`, `tool_result`, `assistant_thinking`, `approval_request`/`approval_response` and `usage` frames. Team of agents: `GET /api/v1/node`, `/api/v1/peers` and the `team` CLI. |
 
 ```bash
-curl -L -o /usr/local/bin/momo https://github.com/10xdev4u-alt/momo/releases/download/latest/momo-linux-x86_64 && chmod +x /usr/local/bin/momo && momo --help
+# Default build (flags off)
+curl -L -o /usr/local/bin/momo https://github.com/10xdev4u-alt/momo/releases/download/latest/momo-linux-x86_64 && chmod +x /usr/local/bin/momo && momo --version
+
+# Flags-on build (Roam UI events + team of agents)
+curl -L -o /usr/local/bin/momo https://github.com/10xdev4u-alt/momo/releases/download/latest/momo-linux-x86_64-ui-events && chmod +x /usr/local/bin/momo && momo --version
 ```
+
+Both binaries are named `nullclaw` internally and the `momo` name is just the installed filename. `momo --version` prints `nullclaw dev` for rolling builds; tagged releases embed their version instead.
 
 See [`docs/ci.md`](docs/ci.md) for what the workflow builds and tests.
 
@@ -136,11 +147,21 @@ See [`docs/ci.md`](docs/ci.md) for what the workflow builds and tests.
 > Debian users who need Zig first can follow [`docs/en/zig-installation.md`](docs/en/zig-installation.md).
 
 ```bash
-git clone https://github.com/nullclaw/nullclaw.git
-cd nullclaw
-zig build -Doptimize=ReleaseSmall
+git clone https://github.com/10xdev4u-alt/momo.git
+cd momo
+zig build -Doptimize=ReleaseSmall -Dtarget=x86_64-linux-musl
 zig build test --summary all
 ```
+
+Build flags (all default off; the `-ui-events` release asset turns on `web_ui_events` and `enable_team`):
+
+| Flag | Default | What it adds | Measured ReleaseSmall, `x86_64-linux-musl` |
+|---|---|---|---|
+| `-Dweb_ui_events=true` | off | Read-only `GET /api/v1/sessions`, `/api/v1/models`, `/api/v1/agents` for the Roam SPA, and web-channel `tool_call`, `tool_result`, `assistant_thinking`, `approval_request`/`approval_response`, `usage` frames (they are not emitted at all when off). | 5,717,184 B (5.7 MB) |
+| `-Denable_team=true` | off | Team of agents: A2A peer delegation, node identity (`/api/v1/node`, `/api/v1/peers`), portable session export/import, `team` CLI commands. | 5,757,632 B (5.8 MB) together with `-Dweb_ui_events=true` |
+| `-Dembed_ui` | off | Reserved packaging flag for embedded Momo Roam assets; no behavior today (the SPA lives in the `momo-roam` repo). | — |
+
+Default build (`zig build -Doptimize=ReleaseSmall -Dtarget=x86_64-linux-musl`) is 5,706,160 B (5.7 MB).
 
 Make `nullclaw` available on `PATH`:
 
@@ -832,11 +853,13 @@ See [Gateway API docs](docs/en/gateway-api.md) for full A2A reference including 
 
 ### Team of agents (multi-node, Phase 5)
 
-Multi-node support is compiled out of the default build behind default-off flags. Build it with:
+Multi-node support is compiled out of the default build behind default-off flags. The rolling `momo-linux-x86_64-ui-events` release asset is built with both `-Denable_team=true -Dweb_ui_events=true` (5,757,632 bytes); to build it yourself:
 
 ```bash
 zig build -Doptimize=ReleaseSmall -Dtarget=x86_64-linux-musl -Denable_team=true -Dweb_ui_events=true
 ```
+
+The `team` subcommands below only exist in a build with `-Denable_team=true`; the default binary answers `Unknown command: team`.
 
 Config (`config.json`):
 
@@ -854,8 +877,8 @@ Config (`config.json`):
 - `GET /api/v1/node` returns the node identity and capabilities; `GET /api/v1/peers` returns the peer roster (never tokens). `/.well-known/agent-card.json` advertises `nodeId`.
 - Cross-node delegation: the `delegate_to_peer` tool (model-invoked) or `nullclaw team delegate <peer> --prompt "..." [--agent NAME] [--session ID]`. The request carries `metadata.origin_node` (and optional `metadata.agent`) over A2A; the target records the session as `peer:<origin>:agent:<agent>:<session>` and writes `sender = {"kind":"agent","node_id":"<origin>"}` plus `origin_node_id` on the delegated entry. The caller receives the target's report.
 - Portable sessions: `nullclaw team export <session> [--out FILE]` writes a `momo.session.v1` JSON document; `nullclaw team import <session> --in FILE` imports it preserving entry ids, order, origin node and sender blocks so the transcript replays identically.
-- `-Dweb_ui_events=true` adds read-only `GET /api/v1/sessions`, `/api/v1/models`, `/api/v1/agents` endpoints for the Roam SPA.
-- `-Dembed_ui` reserves the packaging flag for embedded Momo Roam assets (default off; the SPA lives in the `momo-roam` repo).
+- `-Dweb_ui_events=true` adds read-only `GET /api/v1/sessions`, `/api/v1/models`, `/api/v1/agents` endpoints for the Roam SPA (401 without pairing, 200 with pairing disabled) and the web-channel UI event frames. The default build returns 404 for those routes.
+- `-Dembed_ui` reserves the packaging flag for embedded Momo Roam assets (no behavior today; the SPA lives in the `momo-roam` repo).
 
 End-to-end check: `bash scripts/team_e2e.sh ./zig-out/bin/nullclaw` starts two gateways against a mock OpenAI provider, delegates A → B, verifies B's transcript sender/origin and the export/import round-trip.
 
@@ -881,6 +904,7 @@ End-to-end check: `bash scripts/team_e2e.sh ./zig-out/bin/nullclaw` starts two g
 | `cron list\|status\|add\|add-agent\|once\|once-agent\|remove\|pause\|resume\|run\|update\|runs` | Manage scheduled tasks |
 | `skills list\|install\|remove\|info` | Manage skill packs, including `install --name <query>` registry search |
 | `history list\|show` | View session conversation history |
+| `team node\|peers\|export\|import\|delegate` | Team-of-agents commands (only in `-Denable_team=true` builds) |
 | `memory stats\|count\|reindex\|search\|get\|list\|export-jsonl\|hygiene-report\|drain-outbox\|forget` | Inspect, export, and maintain memory |
 | `hardware scan\|flash\|monitor` | Hardware device management |
 | `config show\|get`, `models list\|summary\|info\|benchmark\|refresh` | Read config/model admin state and manage the model catalog |
@@ -896,7 +920,7 @@ Build and tests are pinned to **Zig 0.16.0**.
 
 ```bash
 zig build                          # Dev build
-zig build -Doptimize=ReleaseSmall  # Release build (5.5 MB measured, x86_64-linux)
+zig build -Doptimize=ReleaseSmall  # Release build (5.7 MB measured, x86_64-linux)
 zig build test --summary all       # 7,500+ tests
 ```
 
@@ -917,7 +941,8 @@ Language:     Zig 0.16.0
 Source files: ~250
 Lines of code: ~249,000
 Tests:        5,300+
-Binary:       5.5 MB (ReleaseSmall, measured 5,549,712 bytes on x86_64-linux)
+Binary:       5.7 MB (ReleaseSmall default build, measured 5,706,160 bytes on x86_64-linux;
+              5,757,632 bytes with -Dweb_ui_events=true -Denable_team=true)
 Peak RSS:     ~1 MB
 Startup:      <2 ms (Apple Silicon)
 Dependencies: 0 (besides libc + optional SQLite)

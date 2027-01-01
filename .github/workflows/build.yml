@@ -90,3 +90,59 @@ jobs:
           body: Rolling build of the latest main branch.
           overwrite_files: true
           files: momo-linux-x86_64
+
+  build-ui-events:
+    name: Build flags-on (web_ui_events + enable_team)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig ${{ env.ZIG_VERSION }}
+        run: |
+          curl -fsSL -o /tmp/zig.tar.xz "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          mkdir -p /opt/zig
+          tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1
+          echo "/opt/zig" >> "$GITHUB_PATH"
+
+      - name: Verify Zig version
+        run: zig version
+
+      - name: Build flags-on binary
+        run: zig build -Doptimize=ReleaseSmall -Dtarget=x86_64-linux-musl -Dweb_ui_events=true -Denable_team=true --prefix zig-out-ui-events
+
+      - name: Confirm binary
+        run: |
+          stat -c 'size: %s bytes' zig-out-ui-events/bin/nullclaw
+          cp zig-out-ui-events/bin/nullclaw momo-linux-x86_64-ui-events
+          chmod +x momo-linux-x86_64-ui-events
+          ./momo-linux-x86_64-ui-events --version
+
+      - name: Upload flags-on binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: momo-linux-x86_64-ui-events
+          path: momo-linux-x86_64-ui-events
+          if-no-files-found: error
+
+  publish-ui-events:
+    name: Publish flags-on rolling asset
+    needs: [build-ui-events, publish]
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: momo-linux-x86_64-ui-events
+
+      - name: Publish momo-linux-x86_64-ui-events to latest
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: latest
+          body: Rolling build of the latest main branch.
+          overwrite_files: true
+          files: momo-linux-x86_64-ui-events
