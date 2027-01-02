@@ -57,15 +57,20 @@ jobs:
         run: |
           zig build -Doptimize=ReleaseSmall -Dtarget=x86_64-linux-musl -Denable_team=true -Dweb_ui_events=true --prefix zig-out-team
           stat -c 'team binary size: %s bytes' zig-out-team/bin/nullclaw
+          cp zig-out-team/bin/nullclaw momo-linux-x86_64-team
+          chmod +x momo-linux-x86_64-team
+          ./momo-linux-x86_64-team --help > /dev/null
 
       - name: Team of agents e2e
-        run: bash scripts/team_e2e.sh ./zig-out-team/bin/nullclaw
+        run: bash scripts/team_e2e.sh ./momo-linux-x86_64-team
 
-      - name: Upload binary artifact
+      - name: Upload binary artifacts
         uses: actions/upload-artifact@v4
         with:
           name: momo-linux-x86_64
-          path: momo-linux-x86_64
+          path: |
+            momo-linux-x86_64
+            momo-linux-x86_64-team
           if-no-files-found: error
 
   publish:
@@ -89,7 +94,9 @@ jobs:
           name: latest
           body: Rolling build of the latest main branch.
           overwrite_files: true
-          files: momo-linux-x86_64
+          files: |
+            momo-linux-x86_64
+            momo-linux-x86_64-team
 
   build-ui-events:
     name: Build flags-on (web_ui_events + enable_team)

@@ -1,0 +1,30 @@
+[Unit]
+Description=Momo gateway (node %i)
+Documentation=https://github.com/10xdev4u-alt/momo
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=momo
+Group=momo
+Environment=MOMO_HOST=127.0.0.1
+Environment=MOMO_PORT=3000
+# Written by deploy/install.sh:
+#   NULLCLAW_HOME=/var/lib/momo/<node>
+#   MOMO_PORT=<port>
+EnvironmentFile=-/etc/momo/nodes/%i.env
+ExecStart=/usr/local/bin/momo gateway --host ${MOMO_HOST} --port ${MOMO_PORT}
+Restart=on-failure
+RestartSec=2
+
+# Hardening: the node only writes its own data directory.
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/momo/%i
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target
